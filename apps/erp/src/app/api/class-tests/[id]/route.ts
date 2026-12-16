@@ -1,97 +1,60 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@nkps/shared/lib/supabase/server";
 import { classTestUpdateSchema } from "@nkps/shared/lib/validations";
-import {
-  getTeacherIdForUser,
-  teacherTeachesClassSubject,
-} from "@/lib/teacher-scope";
+import { computeGrade, resolveGradeScaleForClass } from "@/lib/grading";
+import { teacherTeachesClassSubject } from "@/lib/teacher-scope";
+import { authorizeMarksCaller } from "@/lib/marks-entry";
 
 interface RouteParams {
   params: Promise<{ id: string }>;
 }
 
 /**
- * Loads the class_test row addressed by [id] and, when the caller is a
- * teacher, confirms they teach the (class_id, subject_id) pair. Admins skip
- * the ownership check.
+ * Loads the class test and confirms the caller may change it: an admin, a
+ * class_tests editor, or the teacher of that class and subject.
  */
-async function loadClassTestAndAuthorize(
-  supabase: Awaited<ReturnType<typeof createClient>>,
-  userId: string,
-  testId: string
-): Promise<
-  | { ok: true; classId: string; subjectId: string }
-  | { ok: false; status: number; error: string }
-> {
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("role")
-    .eq("id", userId)
-    .single();
-  if (!profile) {
-    return { ok: false, status: 401, error: "Unauthorized" };
-  }
-  if (profile.role !== "admin" && profile.role !== "teacher") {
-    const { data: perm } = await supabase
-      .from("editor_permissions")
-      .select("feature_key")
-      .eq("editor_id", userId)
-      .eq("feature_key", "class_tests")
-      .maybeSingle();
-    if (!perm) {
-      return { ok: false, status: 403, error: "Forbidden" };
-    }
-  }
+async function loadAndAuthorize(testId: string) {
+  const caller = await authorizeMarksCaller("class_tests");
+  if (!caller.ok) return caller;
+  const { admin } = caller;
 
-  const { data: ct } = await supabase
+  const { data: test } = await admin
     .from("class_tests")
-    .select("id, class_id, subject_id")
+    .select("id, class_id, subject_id, max_marks")
     .eq("id", testId)
     .maybeSingle();
-  if (!ct) {
-    return { ok: false, status: 404, error: "Class test not found" };
+  if (!test) {
+    return { ok: false as const, status: 404, error: "Class test not found" };
   }
-
-  if (profile.role === "teacher") {
-    const teacherId = await getTeacherIdForUser(supabase, userId);
-    if (
-      !teacherId ||
-      !(await teacherTeachesClassSubject(
-        supabase,
-        teacherId,
-        ct.class_id as string,
-        ct.subject_id as string
-      ))
-    ) {
-      return {
-        ok: false,
-        status: 403,
-        error: "You don't teach this class/subject",
-      };
-    }
+  if (
+    caller.teacherId &&
+    !(await teacherTeachesClassSubject(
+      admin,
+      caller.teacherId,
+      test.class_id as string,
+      test.subject_id as string
+    ))
+  ) {
+    return {
+      ok: false as const,
+      status: 403,
+      error: "You don't teach this class/subject",
+    };
   }
-
   return {
-    ok: true,
-    classId: ct.class_id as string,
-    subjectId: ct.subject_id as string,
+    ok: true as const,
+    admin,
+    classId: test.class_id as string,
+    maxMarks: Number(test.max_marks),
   };
 }
 
 export async function PATCH(request: NextRequest, { params }: RouteParams) {
   const { id } = await params;
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  const auth = await loadClassTestAndAuthorize(supabase, user.id, id);
+  const auth = await loadAndAuthorize(id);
   if (!auth.ok) {
     return NextResponse.json({ error: auth.error }, { status: auth.status });
   }
+  const { admin } = auth;
 
   const body = await request.json();
   const parsed = classTestUpdateSchema.safeParse(body);
@@ -114,7 +77,53 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
   }
   patch.updated_at = new Date().toISOString();
 
-  const { error, data } = await supabase
+  // Each saved mark carries its own copy of the maximum, and the final result
+  // is worked out from that copy. Changing the test alone would leave them
+  // disagreeing, so the marks move with it.
+  const newMax = parsed.data.max_marks;
+  if (newMax !== undefined && newMax !== auth.maxMarks) {
+    const { data: marks, error: marksErr } = await admin
+      .from("class_test_results")
+      .select("class_test_id, student_id, marks_obtained, entered_by, remarks")
+      .eq("class_test_id", id);
+    if (marksErr) {
+      console.error("[class-tests.PATCH] read marks:", marksErr);
+      return NextResponse.json(
+        { error: "Failed to update class test" },
+        { status: 500 }
+      );
+    }
+    const tooHigh = marks.filter((m) => Number(m.marks_obtained) > newMax).length;
+    if (tooHigh > 0) {
+      return NextResponse.json(
+        {
+          error: `${tooHigh} student${tooHigh === 1 ? " has" : "s have"} more than ${newMax} marks in this test. Correct those marks first.`,
+        },
+        { status: 409 }
+      );
+    }
+    if (marks.length > 0) {
+      const scale = await resolveGradeScaleForClass(admin, auth.classId);
+      const bands = scale?.bands ?? [];
+      const { error: rescaleErr } = await admin.from("class_test_results").upsert(
+        marks.map((m) => ({
+          ...m,
+          max_marks: newMax,
+          grade: computeGrade((Number(m.marks_obtained) / newMax) * 100, bands),
+        })),
+        { onConflict: "class_test_id,student_id" }
+      );
+      if (rescaleErr) {
+        console.error("[class-tests.PATCH] update marks:", rescaleErr);
+        return NextResponse.json(
+          { error: "Failed to update class test" },
+          { status: 500 }
+        );
+      }
+    }
+  }
+
+  const { error, data } = await admin
     .from("class_tests")
     .update(patch)
     .eq("id", id)
@@ -135,20 +144,13 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
 
 export async function DELETE(_request: NextRequest, { params }: RouteParams) {
   const { id } = await params;
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  const auth = await loadClassTestAndAuthorize(supabase, user.id, id);
+  const auth = await loadAndAuthorize(id);
   if (!auth.ok) {
     return NextResponse.json({ error: auth.error }, { status: auth.status });
   }
+  const { admin } = auth;
 
-  const { error } = await supabase.from("class_tests").delete().eq("id", id);
+  const { error } = await admin.from("class_tests").delete().eq("id", id);
   if (error) {
     console.error("Class test delete error:", error);
     return NextResponse.json(

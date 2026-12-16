@@ -5,10 +5,15 @@ import Link from "next/link";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { useUrlState } from "@nkps/shared/lib/hooks/use-url-state";
 import { Button } from "@nkps/shared/components/ui/button";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { WeekGridSkeleton } from "@/components/timetable/LoadingSkeletons";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@nkps/shared/components/ui/dropdown-menu";
 import { AcademicSessionPicker } from "@nkps/shared/components/AcademicSessionPicker";
@@ -30,12 +35,15 @@ import {
   SelectValue,
 } from "@nkps/shared/components/ui/select";
 import { toast } from "sonner";
-import { Plus, Trash2, Loader2, Clock, CalendarRange, Info, Printer, ChevronDown } from "lucide-react";
+import { Plus, Trash2, Loader2, Clock, CalendarRange, Info, FileDown, ChevronDown, ArrowLeft } from "lucide-react";
 import { adminApi, adminFetch } from "@nkps/shared/lib/admin-api";
-import { formatClassName, formatShortDate } from "@nkps/shared/lib/utils";
+import { saveResponse } from "@nkps/shared/lib/table-export";
+import { formatShortDate } from "@nkps/shared/lib/utils";
 import { teacherOptions } from "@nkps/shared/lib/teacher-options";
 import type { Class, Subject, Teacher, TimetablePeriod } from "@nkps/shared/types";
 import { NativeSelect } from "@nkps/shared/components/ui/native-select";
+import { ClassTimetableOverview } from "@/components/timetable/ClassTimetableOverview";
+import { ClassSelect } from "@/components/ClassSelect";
 
 function defaultDay(): number {
   const today = new Date().getDay(); // 0 = Sunday
@@ -100,6 +108,7 @@ export default function AdminTimetablePage() {
   const [mobileDay, setMobileDay] = useState(defaultDay);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [printing, setPrinting] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   // Period rows the admin added on top of the defaults (a zero period, or
   // periods beyond the default 8) so they have a row to click into.
@@ -335,11 +344,11 @@ const session = useAcademicSession();
     if (!editingId) return;
     const isGroup = formData.group_no > 0;
     if (
-      !confirm(
-        isGroup
-          ? "Remove this group from the period? The other groups stay."
-          : "Remove this period?"
-      )
+      !(await confirmAction({
+        title: isGroup ? "Remove this group from the period?" : "Remove this period?",
+        description: isGroup ? "The other groups stay." : undefined,
+        confirmLabel: isGroup ? "Remove group" : "Remove period",
+      }))
     )
       return;
 
@@ -438,20 +447,26 @@ const session = useAcademicSession();
     };
   });
 
-  const handlePrint = async () => {
-    if (!selectedClassId) return;
-    const res = await adminFetch(
-      `/api/timetable/sheet?class_id=${selectedClassId}`
-    );
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      toast.error(body.error ?? "Failed to generate the timetable");
-      return;
+  // Takes a class id so the overview's per-card button can download a class
+  // that is not the one open.
+  const handlePrint = async (classId: string = selectedClassId) => {
+    if (!classId) return;
+    setPrinting(true);
+    try {
+      const res = await adminFetch(
+        `/api/timetable/sheet?class_id=${classId}`
+      );
+      const failure = await saveResponse(
+        res,
+        "timetable.pdf",
+        "Couldn't generate the timetable"
+      );
+      if (failure) toast.error(failure);
+    } catch {
+      toast.error("Couldn't download the timetable. Check your connection and try again.");
+    } finally {
+      setPrinting(false);
     }
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    window.open(url, "_blank", "noopener");
-    setTimeout(() => URL.revokeObjectURL(url), 10_000);
   };
 
   // One cell of the timetable. Lifted out of the <td> so the week table and
@@ -517,17 +532,28 @@ const session = useAcademicSession();
   return (
     <div>
       <div className="flex items-center justify-between mb-6 flex-wrap gap-2">
-        <h1 className="font-heading text-2xl font-bold text-navy-900 dark:text-white">
-          Timetable
-        </h1>
+        <div className="flex items-center gap-2">
+          {selectedClassId && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={() => setSelectedClassId("")}
+              aria-label="All classes"
+              title="All classes"
+            >
+              <ArrowLeft className="h-4 w-4" />
+            </Button>
+          )}
+          <h1 className="font-heading text-2xl font-bold text-navy-900 dark:text-white">
+            Class Timetable
+          </h1>
+        </div>
         <div className="flex gap-2 flex-wrap items-center">
           <AcademicSessionPicker state={session} />
-          {/* Templates, Auto Generate and Import are each already a sidebar
-              entry under Timetable, so as three more buttons here they were
-              a second doorway to the same three rooms — and on a phone they
-              wrapped into two rows of chrome above a timetable that had not
-              been drawn yet. One menu keeps them reachable from the screen
-              they are used from without spending the width. */}
+          {/* The Setup & Checks tools, reachable from the screen they are used
+              from. As separate buttons they wrapped into two rows of chrome
+              on a phone, above a timetable that had not been drawn yet; one
+              menu keeps them here without spending the width. */}
           <DropdownMenu>
             <DropdownMenuTrigger
               render={<Button variant="outline" className="gap-1.5" />}
@@ -545,68 +571,74 @@ const session = useAcademicSession();
               <DropdownMenuItem render={<Link href="/timetable/import" />}>
                 Import from Excel
               </DropdownMenuItem>
+              <DropdownMenuItem render={<Link href="/timetable/clashes" />}>
+                Clash check
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem render={<Link href="/timetable/setup" />}>
+                All setup &amp; checks
+              </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
-          <Button
+          <ProgressButton
             variant="outline"
-            onClick={handlePrint}
+            onClick={() => handlePrint()}
             disabled={!selectedClassId}
+            pending={printing}
+            pendingLabel="Preparing PDF…"
           >
-            <Printer className="h-4 w-4 mr-1" />
-            Print
-          </Button>
+            <FileDown className="h-4 w-4 mr-1" />
+            Download PDF
+          </ProgressButton>
         </div>
       </div>
 
-      {/* Class selector */}
+      {/* Class selector — only once a class is open. Before that the class
+          list below is the picker, and a dropdown above it would be a second
+          way to do the same thing. */}
+      {selectedClassId && (
       <div className="mb-6 w-full sm:w-72">
-        <Select
+        <ClassSelect
+          classes={classes}
           value={selectedClassId}
-          items={classes.map((c) => ({ value: c.id, label: formatClassName(c) }))}
-          onValueChange={(val) => val && setSelectedClassId(val)}
-        >
-          <SelectTrigger>
-            <SelectValue placeholder="Select a class..." />
-          </SelectTrigger>
-          <SelectContent>
-            {classes.map((c) => (
-              <SelectItem key={c.id} value={c.id} label={formatClassName(c)}>
-                {formatClassName(c)}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+          onValueChange={setSelectedClassId}
+        />
       </div>
+      )}
 
       {!selectedClassId ? (
-        <div className="erp-table-container p-4 sm:p-6">
-          <div className="mx-auto max-w-md text-center py-12">
-            <div className="h-14 w-14 rounded-2xl bg-navy-900/5 dark:bg-white/5 flex items-center justify-center mx-auto mb-4">
-              <Clock className="h-7 w-7 text-navy-900/70 dark:text-white/70" />
+        <>
+          {academicYear && (
+            <div className="mb-4 inline-flex items-center gap-2 rounded-full bg-gray-100 dark:bg-muted px-3 py-1.5 text-xs text-gray-600 dark:text-gray-300">
+              <CalendarRange className="h-3.5 w-3.5" />
+              Academic year {academicYear.name} ·{" "}
+              {formatShortDate(academicYear.start_date)}–
+              {formatShortDate(academicYear.end_date)} · each timetable repeats
+              every week until changed
             </div>
-            <h3 className="text-base font-semibold text-navy-900 dark:text-white mb-1">
-              Pick a class to edit its weekly schedule
-            </h3>
-            <p className="text-sm text-gray-500 dark:text-gray-400 mb-4">
-              Timetables repeat every Monday through Saturday for the entire
-              academic year. Add or update a period once and it applies to every
-              week.
-            </p>
-            {academicYear && (
-              <div className="inline-flex items-center gap-2 rounded-full bg-gray-100 dark:bg-muted px-3 py-1.5 text-xs text-gray-600 dark:text-gray-300">
-                <CalendarRange className="h-3.5 w-3.5" />
-                Academic year {academicYear.name} ·{" "}
-                {formatShortDate(academicYear.start_date)}–
-                {formatShortDate(academicYear.end_date)}
-              </div>
-            )}
-          </div>
-        </div>
-      ) : periodsLoading ? (
-        <div className="flex justify-center py-12">
-          <Loader2 className="h-6 w-6 animate-spin text-gray-400" />
-        </div>
+          )}
+          <ClassTimetableOverview
+            classes={classes}
+            teachers={teachers}
+            onOpen={(id) => {
+              setSelectedClassId(id);
+              window.scrollTo({ top: 0 });
+            }}
+            onPrint={(id) => handlePrint(id)}
+          />
+        </>
       ) : (
+        <SkeletonHandoff
+          loading={periodsLoading}
+          skeleton={
+            <>
+              <div className="mb-3 h-8.5 animate-pulse rounded-lg bg-gray-200 dark:bg-muted" />
+              <div className="mb-3 h-7 w-28 animate-pulse rounded-lg bg-gray-200 dark:bg-muted" />
+              <WeekGridSkeleton />
+            </>
+          }
+        >
+        {() => (
         <>
           {academicYear && (
             <div className="mb-3 flex items-center gap-2 rounded-lg border border-blue-100 dark:border-blue-900/40 bg-blue-50/60 dark:bg-blue-950/20 px-3 py-2 text-xs text-blue-800 dark:text-blue-300">
@@ -723,6 +755,8 @@ const session = useAcademicSession();
           </table>
           </div>
         </>
+        )}
+        </SkeletonHandoff>
       )}
 
       {/* Period Dialog */}

@@ -85,6 +85,12 @@ export function useVisibleSections({
     };
 
     const filterItem = (item: SidebarItem): SidebarItem | null => {
+      if (item.kind === "link" && item.tabs) {
+        const tabs = item.tabs.filter((t) => allowed(t.href));
+        if (tabs.length === 0) return null;
+        const href = allowed(item.href) ? item.href : tabs[0].href;
+        return { ...item, href, tabs };
+      }
       if (item.kind === "link") return allowed(item.href) ? item : null;
       const children = item.children
         .map(filterItem)
@@ -94,10 +100,18 @@ export function useVisibleSections({
       return { ...item, children };
     };
 
-    return sections.map((s) => ({
-      ...s,
-      items: s.items.map(filterItem).filter((x): x is SidebarItem => x !== null),
-    }));
+    const isHub = (item: SidebarItem) =>
+      item.kind === "link" && item.sectionHub === true;
+
+    return sections.map((s) => {
+      const hasOther = s.items.some((i) => !isHub(i) && filterItem(i) !== null);
+      return {
+        ...s,
+        items: s.items
+          .map((i) => (isHub(i) && hasOther ? i : filterItem(i)))
+          .filter((x): x is SidebarItem => x !== null),
+      };
+    });
   }, [sections, ungated, ready, isAdmin, editorAlwaysAllowedHrefs, editorPermissions]);
 
   return { sections: visible, ready, isAdmin };

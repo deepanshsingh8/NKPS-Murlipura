@@ -2,7 +2,7 @@
 
 import { Input } from "@nkps/shared/components/ui/input";
 import { Label } from "@nkps/shared/components/ui/label";
-import { Checkbox } from "@nkps/shared/components/ui/checkbox";
+import { Switch } from "@nkps/shared/components/ui/switch";
 import {
   Card,
   CardContent,
@@ -122,12 +122,12 @@ export function RoundingSection({
               className="mt-1 font-mono"
             />
           </div>
-          <div className="flex items-center gap-2 md:pt-6">
-            <Checkbox
+          <div className="flex items-center gap-3 md:pt-6">
+            <Switch
               id="round-raw-marks"
               checked={roundRawMarks}
               onCheckedChange={(v) =>
-                onChange({ round_raw_marks: Boolean(v) })
+                onChange({ round_raw_marks: v })
               }
               disabled={noRounding}
             />

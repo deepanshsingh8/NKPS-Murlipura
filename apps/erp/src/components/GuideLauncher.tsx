@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useRef, useEffect, useCallback } from "react";
+import { useMagnetic } from "@nkps/shared/hooks/useMagnetic";
 import { useSheetDrag } from "@nkps/shared/hooks/useSheetDrag";
 import { usePathname } from "next/navigation";
 import {
@@ -216,9 +217,12 @@ export function GuideLauncher() {
     },
   });
 
+  const magnetRef = useMagnetic<HTMLButtonElement>();
+
   if (!open) {
     return (
       <button
+        ref={magnetRef}
         type="button"
         onClick={() => setOpen(true)}
         title="Ask how to use this screen"

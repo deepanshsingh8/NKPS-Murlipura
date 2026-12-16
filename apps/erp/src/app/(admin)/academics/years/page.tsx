@@ -3,6 +3,9 @@
 import { useEffect, useState, useMemo } from "react";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { Button } from "@nkps/shared/components/ui/button";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { TableSkeleton } from "@/components/admin/TableSkeleton";
 import { Input } from "@nkps/shared/components/ui/input";
 import { Label } from "@nkps/shared/components/ui/label";
 import { Badge } from "@nkps/shared/components/ui/badge";
@@ -176,9 +179,11 @@ export default function AdminAcademicYearsPage() {
 
     const willRemove = deps ? describeDependencies(deps.cascade) : "";
     if (
-      !confirm(
-        `Delete the academic year "${year.name}"?${willRemove ? `\n\nThis also removes ${willRemove}.` : ""}\n\nThis cannot be undone.`
-      )
+      !(await confirmAction({
+        title: `Delete the academic year "${year.name}"?`,
+        description: `${willRemove ? `This also removes ${willRemove}.\n\n` : ""}This cannot be undone.`,
+        confirmLabel: "Delete year",
+      }))
     )
       return;
 
@@ -372,11 +377,8 @@ export default function AdminAcademicYearsPage() {
       </div>
 
       <div className="erp-table-container p-4 sm:p-6">
-        {loading ? (
-          <div className="flex justify-center py-12">
-            <Loader2 className="h-6 w-6 animate-spin text-gray-400 dark:text-gray-500" />
-          </div>
-        ) : years.length === 0 ? (
+        <SkeletonHandoff loading={loading} skeleton={<TableSkeleton toolbar columns={8} />}>
+        {() => years.length === 0 ? (
           <p className="text-center py-12 text-gray-500 dark:text-gray-400">
             No academic years found. Add one to get started.
           </p>
@@ -519,6 +521,7 @@ export default function AdminAcademicYearsPage() {
           </Table>
           </>
         )}
+        </SkeletonHandoff>
       </div>
 
       {/* Add Academic Year Dialog */}

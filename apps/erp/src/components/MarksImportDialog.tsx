@@ -21,14 +21,15 @@ import {
   TableHeader,
   TableRow,
 } from "@nkps/shared/components/ui/table";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
 import {
   Upload,
   Download,
-  Loader2,
   CheckCircle2,
   AlertTriangle,
 } from "lucide-react";
 import { toast } from "sonner";
+import { saveResponse } from "@nkps/shared/lib/table-export";
 
 interface RowResult {
   index: number;
@@ -69,6 +70,7 @@ export function MarksImportDialog({
   const [file, setFile] = useState<File | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [committing, setCommitting] = useState(false);
+  const [downloadingTemplate, setDownloadingTemplate] = useState(false);
   const [rows, setRows] = useState<RowResult[] | null>(null);
   const [summary, setSummary] = useState<ImportSummary | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -113,9 +115,22 @@ export function MarksImportDialog({
     }
   }
 
-  function downloadTemplate() {
+  async function downloadTemplate() {
     const url = `/api/results/export?class_id=${classId}&exam_type_id=${examTypeId}&subject_id=${subjectId}`;
-    window.open(url, "_blank");
+    setDownloadingTemplate(true);
+    try {
+      const res = await fetch(url, { credentials: "same-origin" });
+      const failure = await saveResponse(
+        res,
+        "marks-template.csv",
+        "Couldn't generate the template"
+      );
+      if (failure) toast.error(failure);
+    } catch {
+      toast.error("Couldn't download the template. Check your connection and try again.");
+    } finally {
+      setDownloadingTemplate(false);
+    }
   }
 
   const hasErrors = (summary?.errors ?? 0) > 0;
@@ -154,16 +169,18 @@ export function MarksImportDialog({
 
         <div className="space-y-4">
           <div className="flex items-center justify-between gap-2 flex-wrap">
-            <Button
+            <ProgressButton
+              pending={downloadingTemplate}
+              pendingLabel="Preparing…"
               type="button"
               variant="outline"
               size="sm"
               onClick={downloadTemplate}
-              disabled={disabledAll}
+              disabled={disabledAll || downloadingTemplate}
             >
               <Download className="h-4 w-4 mr-2" />
               Download template
-            </Button>
+            </ProgressButton>
             <div className="flex items-center gap-2">
               <input
                 ref={fileRef}
@@ -190,18 +207,17 @@ export function MarksImportDialog({
                   {(file.size / 1024).toFixed(1)} KB
                 </p>
               </div>
-              <Button
+              <ProgressButton
+                pending={previewing}
+                pendingLabel="Checking…"
                 type="button"
                 size="sm"
                 onClick={() => runImport(true)}
                 disabled={previewing || committing}
                 className="bg-navy-900 text-white hover:bg-navy-900/90"
               >
-                {previewing ? (
-                  <Loader2 className="h-4 w-4 animate-spin mr-2" />
-                ) : null}
                 Preview
-              </Button>
+              </ProgressButton>
             </div>
           )}
 
@@ -316,19 +332,17 @@ export function MarksImportDialog({
           <DialogClose render={<Button type="button" variant="outline" />}>
             Close
           </DialogClose>
-          <Button
+          <ProgressButton
+            pending={committing}
+            pendingLabel="Importing…"
             type="button"
             onClick={() => runImport(false)}
             disabled={!canCommit || committing}
             className="bg-navy-900 text-white hover:bg-navy-900/90"
           >
-            {committing ? (
-              <Loader2 className="h-4 w-4 animate-spin mr-2" />
-            ) : (
-              <Upload className="h-4 w-4 mr-2" />
-            )}
+            <Upload className="h-4 w-4 mr-2" />
             Apply import
-          </Button>
+          </ProgressButton>
         </DialogFooter>
       </DialogContent>
     </Dialog>

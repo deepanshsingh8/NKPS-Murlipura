@@ -1,12 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@nkps/shared/lib/supabase/server";
-import { createAdminClient } from "@nkps/shared/lib/supabase/admin";
 import { ptmNotesBulkSchema } from "@nkps/shared/lib/validations";
-import { getTeacherIdForUser, getTeacherStudentIds } from "@/lib/teacher-scope";
+import { getTeacherStudentIds } from "@/lib/teacher-scope";
+import { authorizeMarksCaller } from "@/lib/marks-entry";
+import { editorReader } from "@/lib/editor-reader";
 
-// GET /api/ptm-notes?class_id=&exam_type_id=&student_id=
+// GET /api/ptm-notes?class_id=&exam_type_id=&student_id=&meeting_date=
 // Returns ptm_notes matching the filters. RLS scopes visibility:
-//   - admins: all rows
+//   - admins, and editors holding ptm_notes: all rows
 //   - teachers: rows for students in their class scope
 //   - parents: rows for their own children (student_id implied)
 // When class_id is supplied, joins through student_enrollments to filter.
@@ -23,16 +24,23 @@ export async function GET(request: NextRequest) {
   const classId = params.get("class_id");
   const examTypeId = params.get("exam_type_id");
   const studentId = params.get("student_id");
+  const meetingDate = params.get("meeting_date");
+
+  const reader = await editorReader(supabase, user.id, "ptm_notes");
 
   // Resolve in-scope student ids first when filtering by class — cheaper
   // than a SQL join and keeps the shape simple.
   let studentIdScope: string[] | null = null;
   if (classId) {
-    const { data: enrollments } = await supabase
+    const { data: enrollments, error: enrollErr } = await reader
       .from("student_enrollments")
       .select("student_id")
       .eq("class_id", classId)
       .eq("status", "active");
+    if (enrollErr) {
+      console.error("[ptm-notes.GET] class list:", enrollErr);
+      return NextResponse.json({ error: "Failed to load PTM notes" }, { status: 500 });
+    }
     studentIdScope = (enrollments ?? []).map(
       (e) => e.student_id as string
     );
@@ -42,7 +50,7 @@ export async function GET(request: NextRequest) {
     }
   }
 
-  let query = supabase
+  let query = reader
     .from("ptm_notes")
     .select(
       "id, student_id, exam_type_id, meeting_date, attendance, teacher_remarks, parent_remarks, action_points, recorded_by, created_at, updated_at"
@@ -50,6 +58,7 @@ export async function GET(request: NextRequest) {
     .order("meeting_date", { ascending: false });
 
   if (studentIdScope) query = query.in("student_id", studentIdScope);
+  if (meetingDate) query = query.eq("meeting_date", meetingDate);
   if (studentId) query = query.eq("student_id", studentId);
   if (examTypeId) query = query.eq("exam_type_id", examTypeId);
 
@@ -68,33 +77,11 @@ export async function GET(request: NextRequest) {
 // Bulk upsert via ON CONFLICT(student_id, meeting_date). Teacher and admin
 // allowed; RLS enforces per-row access beyond that.
 export async function POST(request: Request) {
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const caller = await authorizeMarksCaller("ptm_notes");
+  if (!caller.ok) {
+    return NextResponse.json({ error: caller.error }, { status: caller.status });
   }
-
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("role, teacher_id")
-    .eq("id", user.id)
-    .single();
-  if (!profile) {
-    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-  }
-  if (profile.role !== "admin" && profile.role !== "teacher") {
-    const { data: perm } = await supabase
-      .from("editor_permissions")
-      .select("feature_key")
-      .eq("editor_id", user.id)
-      .eq("feature_key", "ptm_notes")
-      .maybeSingle();
-    if (!perm) {
-      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-    }
-  }
+  const { admin } = caller;
 
   const body = await request.json();
   const parsed = ptmNotesBulkSchema.safeParse(body);
@@ -106,21 +93,10 @@ export async function POST(request: Request) {
   }
   const { exam_type_id, entries } = parsed.data;
 
-  // Explicit teacher-scope guard (defense-in-depth alongside the ptm_notes RLS
-  // WITH CHECK). A teacher may only write notes for students in their class
-  // scope; admins / staff-with-grant are not class-scoped. Returns a clean 403
-  // instead of letting RLS silently drop out-of-scope rows. (Phase 3)
-  if (profile.role === "teacher") {
-    const admin = createAdminClient();
-    const teacherId =
-      (profile.teacher_id as string | null) ??
-      (await getTeacherIdForUser(admin, user.id));
-    if (!teacherId) {
-      return NextResponse.json({ error: "No teacher record linked to this account" }, { status: 403 });
-    }
-    const inScope = await getTeacherStudentIds(admin, teacherId);
-    const outOfScope = entries.filter((e) => !inScope.has(e.student_id));
-    if (outOfScope.length > 0) {
+  // A teacher may only write notes for students in their own classes.
+  if (caller.teacherId) {
+    const inScope = await getTeacherStudentIds(admin, caller.teacherId);
+    if (entries.some((e) => !inScope.has(e.student_id))) {
       return NextResponse.json(
         { error: "You can only record PTM notes for students in your own classes." },
         { status: 403 }
@@ -130,16 +106,18 @@ export async function POST(request: Request) {
 
   const rows = entries.map((e) => ({
     student_id: e.student_id,
-    exam_type_id: exam_type_id ?? null,
+    // Left out when no exam is chosen, so re-saving a meeting without picking
+    // its exam keeps the link it already has.
+    ...(exam_type_id ? { exam_type_id } : {}),
     meeting_date: e.meeting_date,
     attendance: e.attendance,
     teacher_remarks: e.teacher_remarks ?? null,
     parent_remarks: e.parent_remarks ?? null,
     action_points: e.action_points ?? null,
-    recorded_by: user.id,
+    recorded_by: caller.userId,
   }));
 
-  const { data, error } = await supabase
+  const { data, error } = await admin
     .from("ptm_notes")
     .upsert(rows, { onConflict: "student_id,meeting_date" })
     .select(

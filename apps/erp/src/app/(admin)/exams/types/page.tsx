@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState, useCallback } from "react";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { Button } from "@nkps/shared/components/ui/button";
-import { useAcademicSession } from "@nkps/shared/lib/hooks/use-academic-session";
+import { useExamScope } from "@/components/exams/ExamScope";
 import { Input } from "@nkps/shared/components/ui/input";
 import { Label } from "@nkps/shared/components/ui/label";
 import {
@@ -28,6 +28,8 @@ import {
   TableHeader,
   TableRow,
 } from "@nkps/shared/components/ui/table";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import { toast } from "sonner";
 import {
   Plus,
@@ -46,7 +48,8 @@ import {
   Layers,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { adminApi } from "@nkps/shared/lib/admin-api";
+import { adminApi, fetchRowDependencies } from "@nkps/shared/lib/admin-api";
+import { describeDependencies } from "@nkps/shared/lib/row-dependencies";
 import { cn } from "@nkps/shared/lib/utils";
 import { categoricalSolid } from "@nkps/shared/lib/palette";
 import type {
@@ -55,6 +58,7 @@ import type {
   ExamClassLevel,
   AcademicYear,
 } from "@nkps/shared/types";
+import { Bone, TableBones } from "@/components/exams/Bones";
 
 const KIND_OPTIONS: { value: ExamKind; label: string; hint: string }[] = [
   { value: "term_exam", label: "Term Exam", hint: "Major exams (Half-Yearly, Annual)" },
@@ -187,10 +191,10 @@ export default function AdminExamTypesPage() {
   const [submitting, setSubmitting] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
 
-  // This page's year dropdown IS the shared session selector: backing it with
-  // the same URL-held state means a session chosen here is the session every
+  // This page's year dropdown IS the shared session selector: reading it from
+  // the exam scope means a session chosen here is the session every
   // other admin page shows, instead of two controls that quietly disagree.
-  const session = useAcademicSession();
+  const { session } = useExamScope();
   const selectedYearId = session.sessionId ?? "";
   const setSelectedYearId = session.setSessionId;
   const [selectedLevel, setSelectedLevel] = useState<ExamClassLevel>("all");
@@ -354,17 +358,31 @@ export default function AdminExamTypesPage() {
     setSubmitting(false);
   };
 
-  const handleDelete = async (id: string) => {
-    if (!confirm("Delete this exam type? This cannot be undone.")) return;
+  const handleDelete = async (exam: ExamType) => {
+    const deps = await fetchRowDependencies("exam_types", exam.id);
+    if (deps && deps.blockingTotal > 0) {
+      toast.error(
+        `"${exam.name}" can't be deleted: it still has ${describeDependencies(deps.blocking)}.`,
+        { duration: 10000 }
+      );
+      return;
+    }
+    const alsoRemoved = deps ? describeDependencies(deps.cascade) : "";
+    const confirmed = await confirmAction({
+      title: `Delete "${exam.name}"?`,
+      description: `${alsoRemoved ? `This also removes ${alsoRemoved}.\n\n` : ""}This cannot be undone.`,
+      confirmLabel: "Delete exam type",
+    });
+    if (!confirmed) return;
 
     const result = await adminApi({
       action: "delete",
       table: "exam_types",
-      match: { column: "id", value: id },
+      match: { column: "id", value: exam.id },
     });
 
     if (!result.success) {
-      toast.error("Failed to delete exam type");
+      toast.error(result.error || "Failed to delete exam type");
       return;
     }
 
@@ -393,12 +411,13 @@ export default function AdminExamTypesPage() {
     const even = roundToTwo(remaining / scoped.length);
     const drift = roundToTwo(remaining - even * scoped.length);
 
-    if (
-      !confirm(
-        `Distribute ${remaining}% evenly across ${scoped.length} ${LEVEL_LABELS[selectedLevel]} exam${scoped.length > 1 ? "s" : ""} (~${even}% each)?`
-      )
-    )
-      return;
+    const confirmed = await confirmAction({
+      title: `Distribute ${remaining}% evenly?`,
+      description: `Across ${scoped.length} ${LEVEL_LABELS[selectedLevel]} exam${scoped.length > 1 ? "s" : ""} (~${even}% each).`,
+      confirmLabel: "Distribute",
+      hold: false,
+    });
+    if (!confirmed) return;
 
     setSubmitting(true);
     const updates = scoped.map((exam, i) =>
@@ -420,14 +439,6 @@ export default function AdminExamTypesPage() {
     await fetchData();
     setSubmitting(false);
   };
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-8 w-8 animate-spin text-navy-900 dark:text-white" />
-      </div>
-    );
-  }
 
   const selectedYear = academicYears.find((y) => y.id === selectedYearId);
   const selectedDef = LEVEL_MAP[selectedLevel];
@@ -470,6 +481,7 @@ export default function AdminExamTypesPage() {
           </Select>
           <Button
             onClick={openAdd}
+            disabled={loading}
             className="bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900 shadow-sm"
           >
             <Plus className="h-4 w-4 mr-2" />
@@ -478,215 +490,221 @@ export default function AdminExamTypesPage() {
         </div>
       </div>
 
-      {/* Unbalanced banner */}
-      {unbalancedLevels.length > 0 && selectedYear && (
-        <div className="mb-5 rounded-xl border border-amber-200 bg-gradient-to-r from-amber-50 to-orange-50 dark:border-amber-900/40 dark:from-amber-950/20 dark:to-orange-950/10 p-4 flex items-start gap-3 shadow-sm">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-amber-100 dark:bg-amber-900/40">
-            <AlertTriangle className="h-5 w-5 text-amber-600 dark:text-amber-400" />
-          </div>
-          <div className="flex-1">
-            <p className="text-sm font-semibold text-amber-900 dark:text-amber-200">
-              {unbalancedLevels.length} level
-              {unbalancedLevels.length > 1 ? "s" : ""} unbalanced for{" "}
-              {selectedYear.name}
-            </p>
-            <p className="text-xs text-amber-800/80 dark:text-amber-300/80 mt-1">
-              Weightages for each level must sum to exactly 100% before results
-              can be calculated. Click a level below to review.
-            </p>
-            <div className="flex flex-wrap gap-2 mt-2.5">
-              {unbalancedLevels.map((lvl) => {
-                const c = levelCoverage[lvl];
-                const Icon = LEVEL_MAP[lvl].theme.icon;
+      <SkeletonHandoff loading={loading} skeleton={<ExamTypeBones />}>
+        {() => (
+          <>
+            {/* Unbalanced banner */}
+            {unbalancedLevels.length > 0 && selectedYear && (
+              <div className="mb-5 rounded-xl border border-amber-200 bg-gradient-to-r from-amber-50 to-orange-50 dark:border-amber-900/40 dark:from-amber-950/20 dark:to-orange-950/10 p-4 flex items-start gap-3 shadow-sm">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-amber-100 dark:bg-amber-900/40">
+                  <AlertTriangle className="h-5 w-5 text-amber-600 dark:text-amber-400" />
+                </div>
+                <div className="flex-1">
+                  <p className="text-sm font-semibold text-amber-900 dark:text-amber-200">
+                    {unbalancedLevels.length} level
+                    {unbalancedLevels.length > 1 ? "s" : ""} unbalanced for{" "}
+                    {selectedYear.name}
+                  </p>
+                  <p className="text-xs text-amber-800/80 dark:text-amber-300/80 mt-1">
+                    Weightages for each level must sum to exactly 100% before results
+                    can be calculated. Click a level below to review.
+                  </p>
+                  <div className="flex flex-wrap gap-2 mt-2.5">
+                    {unbalancedLevels.map((lvl) => {
+                      const c = levelCoverage[lvl];
+                      const Icon = LEVEL_MAP[lvl].theme.icon;
+                      return (
+                        <button
+                          key={lvl}
+                          onClick={() => setSelectedLevel(lvl)}
+                          className={cn(
+                            "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors",
+                            c.state === "over"
+                              ? "bg-red-50 text-red-700 border-red-200 hover:bg-red-100 dark:bg-red-950/30 dark:text-red-300 dark:border-red-900/50"
+                              : "bg-amber-100 text-amber-800 border-amber-200 hover:bg-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-900/50"
+                          )}
+                        >
+                          <Icon className="h-3 w-3" />
+                          {LEVEL_MAP[lvl].short} · {c.sum}%
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Level cards grid */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3 mb-6">
+              {LEVEL_DEFS.map((lvl) => {
+                const cov = levelCoverage[lvl.value];
+                const isActive = selectedLevel === lvl.value;
+                const visibleExams = yearExams.filter((e) =>
+                  examAppliesToLevel(e.class_level, lvl.value)
+                );
                 return (
-                  <button
-                    key={lvl}
-                    onClick={() => setSelectedLevel(lvl)}
-                    className={cn(
-                      "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors",
-                      c.state === "over"
-                        ? "bg-red-50 text-red-700 border-red-200 hover:bg-red-100 dark:bg-red-950/30 dark:text-red-300 dark:border-red-900/50"
-                        : "bg-amber-100 text-amber-800 border-amber-200 hover:bg-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-900/50"
-                    )}
-                  >
-                    <Icon className="h-3 w-3" />
-                    {LEVEL_MAP[lvl].short} · {c.sum}%
-                  </button>
+                  <LevelCard
+                    key={lvl.value}
+                    def={lvl}
+                    coverage={cov}
+                    isActive={isActive}
+                    isAllTab={lvl.value === "all"}
+                    exams={visibleExams}
+                    segmentColors={examSegmentColor}
+                    onClick={() => setSelectedLevel(lvl.value)}
+                  />
                 );
               })}
             </div>
-          </div>
-        </div>
-      )}
 
-      {/* Level cards grid */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3 mb-6">
-        {LEVEL_DEFS.map((lvl) => {
-          const cov = levelCoverage[lvl.value];
-          const isActive = selectedLevel === lvl.value;
-          const visibleExams = yearExams.filter((e) =>
-            examAppliesToLevel(e.class_level, lvl.value)
-          );
-          return (
-            <LevelCard
-              key={lvl.value}
-              def={lvl}
-              coverage={cov}
-              isActive={isActive}
-              isAllTab={lvl.value === "all"}
-              exams={visibleExams}
-              segmentColors={examSegmentColor}
-              onClick={() => setSelectedLevel(lvl.value)}
-            />
-          );
-        })}
-      </div>
-
-      {/* Selected level detail bar */}
-      <div
-        className={cn(
-          "rounded-t-xl border-b-0 p-4 flex items-start justify-between gap-3 flex-wrap",
-          levelHeaderBg(selectedDef.theme.color)
-        )}
-      >
-        <div className="flex items-start gap-3">
-          <div
-            className={cn(
-              "flex h-10 w-10 shrink-0 items-center justify-center rounded-lg",
-              levelIconBg(selectedDef.theme.color)
-            )}
-          >
-            <selectedDef.theme.icon
-              className={cn("h-5 w-5", levelIconColor(selectedDef.theme.color))}
-            />
-          </div>
-          <div>
-            <h2 className="font-heading text-lg font-bold text-navy-900 dark:text-white leading-tight">
-              {selectedDef.label}
-              {selectedIsScoped && (
-                <span className="ml-2 text-xs font-normal text-gray-500 dark:text-gray-400">
-                  {selectedDef.range}
-                </span>
+            {/* Selected level detail bar */}
+            <div
+              className={cn(
+                "rounded-t-xl border-b-0 p-4 flex items-start justify-between gap-3 flex-wrap",
+                levelHeaderBg(selectedDef.theme.color)
               )}
-            </h2>
-            <p className="text-xs text-gray-600 dark:text-gray-400 mt-0.5">
-              {selectedDef.hint}
-              {selectedIsScoped &&
-                " · 'All Levels' exams contribute to this total too."}
-            </p>
-          </div>
-        </div>
-        {selectedIsScoped && (
-          <div className="flex items-center gap-2">
-            <CoverageChip status={tabCoverage} />
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={handleAutoBalance}
-              disabled={
-                submitting ||
-                yearExams.filter((e) => e.class_level === selectedLevel)
-                  .length === 0
-              }
-              className="h-8 text-xs bg-white/80 dark:bg-gray-900/60"
             >
-              <Scale className="h-3.5 w-3.5 mr-1.5" />
-              Auto-balance
-            </Button>
-          </div>
-        )}
-      </div>
-
-      {/* Exams table */}
-      <div className="erp-table-container rounded-t-none border-t-0 p-6">
-        {tabExams.length === 0 ? (
-          <div className="text-center py-16 text-gray-400 dark:text-gray-500">
-            <ClipboardList className="h-12 w-12 mx-auto mb-3 opacity-40" />
-            <p className="text-sm font-medium">No exams for this level yet</p>
-            <p className="text-xs text-gray-400 dark:text-gray-600 mt-1">
-              Click &quot;Add Exam Type&quot; and choose &quot;
-              {selectedDef.label}&quot; to start building this scheme.
-            </p>
-          </div>
-        ) : (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead className="w-[40px]"></TableHead>
-                <TableHead>Name</TableHead>
-                <TableHead>Kind</TableHead>
-                <TableHead>Applies To</TableHead>
-                <TableHead>Max Marks</TableHead>
-                <TableHead>Weightage</TableHead>
-                <TableHead>Upper Header</TableHead>
-                <TableHead>Sort</TableHead>
-                <TableHead className="text-right">Actions</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {tabExams.map((et) => (
-                <TableRow key={et.id}>
-                  <TableCell>
-                    <span
-                      className={cn(
-                        "block h-6 w-1.5 rounded-full",
-                        examSegmentColor[et.id] ?? "bg-gray-300"
-                      )}
-                      aria-hidden
-                    />
-                  </TableCell>
-                  <TableCell className="font-medium">{et.name}</TableCell>
-                  <TableCell>
-                    <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300">
-                      {KIND_LABELS[et.kind ?? "term_exam"]}
-                    </span>
-                  </TableCell>
-                  <TableCell>
-                    <AppliesToPill level={et.class_level ?? "all"} />
-                  </TableCell>
-                  <TableCell>{et.max_marks}</TableCell>
-                  <TableCell>
-                    {et.weightage !== null ? (
-                      <span className="font-semibold tabular-nums">
-                        {et.weightage}%
+              <div className="flex items-start gap-3">
+                <div
+                  className={cn(
+                    "flex h-10 w-10 shrink-0 items-center justify-center rounded-lg",
+                    levelIconBg(selectedDef.theme.color)
+                  )}
+                >
+                  <selectedDef.theme.icon
+                    className={cn("h-5 w-5", levelIconColor(selectedDef.theme.color))}
+                  />
+                </div>
+                <div>
+                  <h2 className="font-heading text-lg font-bold text-navy-900 dark:text-white leading-tight">
+                    {selectedDef.label}
+                    {selectedIsScoped && (
+                      <span className="ml-2 text-xs font-normal text-gray-500 dark:text-gray-400">
+                        {selectedDef.range}
                       </span>
-                    ) : (
-                      <span className="text-gray-400">—</span>
                     )}
-                  </TableCell>
-                  <TableCell className="text-xs text-gray-500 max-w-[200px] truncate">
-                    {et.upper_header ?? "—"}
-                  </TableCell>
-                  <TableCell>{et.sort_order}</TableCell>
-                  <TableCell className="text-right">
-                    <div className="flex items-center justify-end gap-2">
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        onClick={() => openEdit(et)}
-                        aria-label="Edit exam type"
-                        className="text-blue-500 hover:text-blue-700 hover:bg-blue-50 dark:hover:bg-blue-950/30"
-                      >
-                        <Pencil className="h-4 w-4" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        onClick={() => handleDelete(et.id)}
-                        aria-label="Delete exam type"
-                        className="text-red-500 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/30"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </Button>
-                    </div>
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+                  </h2>
+                  <p className="text-xs text-gray-600 dark:text-gray-400 mt-0.5">
+                    {selectedDef.hint}
+                    {selectedIsScoped &&
+                      " · 'All Levels' exams contribute to this total too."}
+                  </p>
+                </div>
+              </div>
+              {selectedIsScoped && (
+                <div className="flex items-center gap-2">
+                  <CoverageChip status={tabCoverage} />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleAutoBalance}
+                    disabled={
+                      submitting ||
+                      yearExams.filter((e) => e.class_level === selectedLevel)
+                        .length === 0
+                    }
+                    className="h-8 text-xs bg-white/80 dark:bg-gray-900/60"
+                  >
+                    <Scale className="h-3.5 w-3.5 mr-1.5" />
+                    Auto-balance
+                  </Button>
+                </div>
+              )}
+            </div>
+
+            {/* Exams table */}
+            <div className="erp-table-container rounded-t-none border-t-0 p-6">
+              {tabExams.length === 0 ? (
+                <div className="text-center py-16 text-gray-400 dark:text-gray-500">
+                  <ClipboardList className="h-12 w-12 mx-auto mb-3 opacity-40" />
+                  <p className="text-sm font-medium">No exams for this level yet</p>
+                  <p className="text-xs text-gray-400 dark:text-gray-600 mt-1">
+                    Click &quot;Add Exam Type&quot; and choose &quot;
+                    {selectedDef.label}&quot; to start building this scheme.
+                  </p>
+                </div>
+              ) : (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead className="w-[40px]"></TableHead>
+                      <TableHead>Name</TableHead>
+                      <TableHead>Kind</TableHead>
+                      <TableHead>Applies To</TableHead>
+                      <TableHead>Max Marks</TableHead>
+                      <TableHead>Weightage</TableHead>
+                      <TableHead>Upper Header</TableHead>
+                      <TableHead>Sort</TableHead>
+                      <TableHead className="text-right">Actions</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {tabExams.map((et) => (
+                      <TableRow key={et.id}>
+                        <TableCell>
+                          <span
+                            className={cn(
+                              "block h-6 w-1.5 rounded-full",
+                              examSegmentColor[et.id] ?? "bg-gray-300"
+                            )}
+                            aria-hidden
+                          />
+                        </TableCell>
+                        <TableCell className="font-medium">{et.name}</TableCell>
+                        <TableCell>
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300">
+                            {KIND_LABELS[et.kind ?? "term_exam"]}
+                          </span>
+                        </TableCell>
+                        <TableCell>
+                          <AppliesToPill level={et.class_level ?? "all"} />
+                        </TableCell>
+                        <TableCell>{et.max_marks}</TableCell>
+                        <TableCell>
+                          {et.weightage !== null ? (
+                            <span className="font-semibold tabular-nums">
+                              {et.weightage}%
+                            </span>
+                          ) : (
+                            <span className="text-gray-400">—</span>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-xs text-gray-500 max-w-[200px] truncate">
+                          {et.upper_header ?? "—"}
+                        </TableCell>
+                        <TableCell>{et.sort_order}</TableCell>
+                        <TableCell className="text-right">
+                          <div className="flex items-center justify-end gap-2">
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              onClick={() => openEdit(et)}
+                              aria-label="Edit exam type"
+                              className="text-blue-500 hover:text-blue-700 hover:bg-blue-50 dark:hover:bg-blue-950/30"
+                            >
+                              <Pencil className="h-4 w-4" />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              onClick={() => handleDelete(et)}
+                              aria-label="Delete exam type"
+                              className="text-red-500 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/30"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+            </div>
+          </>
         )}
-      </div>
+      </SkeletonHandoff>
 
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
         <DialogContent className="sm:max-w-md">
@@ -1230,4 +1248,20 @@ function stateColor(state: CoverageStatus["state"]): string {
     default:
       return "text-gray-400 dark:text-gray-500";
   }
+}
+
+function ExamTypeBones() {
+  return (
+    <div>
+      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3 mb-6">
+        {LEVEL_DEFS.map((lvl) => (
+          <Bone key={lvl.value} className="h-32 rounded-xl" />
+        ))}
+      </div>
+      <Bone className="h-18 rounded-t-xl rounded-b-none" />
+      <div className="erp-table-container rounded-t-none border-t-0 p-6">
+        <TableBones rows={4} columns={6} />
+      </div>
+    </div>
+  );
 }

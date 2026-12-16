@@ -435,6 +435,8 @@ interface PanelPosition {
   top: number;
   left: number;
   maxHeight: number;
+  /** True when the panel sits above its header cell. */
+  above?: boolean;
 }
 
 /**
@@ -467,7 +469,7 @@ function computePosition(anchor: HTMLElement): PanelPosition {
   const above = r.top - margin;
   // Flip above the header when there's clearly more room up there.
   if (below < 240 && above > below) {
-    return { top: Math.max(margin, r.top - Math.min(above, 380) - 4), left, maxHeight: Math.min(above, 380) };
+    return { top: Math.max(margin, r.top - Math.min(above, 380) - 4), left, maxHeight: Math.min(above, 380), above: true };
   }
   return { top: r.bottom + 4, left, maxHeight: Math.min(Math.max(below, 180), 380) };
 }
@@ -714,7 +716,11 @@ const FilterPanel = React.forwardRef<HTMLDivElement, FilterPanelProps>(
         className={
           position.left < 0
             ? "fixed inset-x-0 bottom-0 z-[60] flex flex-col overflow-hidden rounded-t-2xl border-t border-gray-200 bg-white pb-[env(safe-area-inset-bottom,0px)] text-left shadow-2xl dark:border-gray-700 dark:bg-gray-900"
-            : "fixed z-[60] flex flex-col overflow-hidden rounded-xl border border-gray-200 bg-white text-left shadow-xl dark:border-gray-700 dark:bg-gray-900"
+            : cn(
+                "fixed z-[60] flex flex-col overflow-hidden rounded-xl border border-gray-200 bg-white text-left shadow-xl dark:border-gray-700 dark:bg-gray-900",
+                "animate-in fade-in zoom-in-95 duration-100",
+                position.above ? "origin-bottom" : "origin-top"
+              )
         }
       >
         <div className="flex items-center justify-between gap-2 border-b border-gray-100 px-3 py-2 dark:border-gray-800">
@@ -920,7 +926,7 @@ export function TableFilterSummary({
 // incomplete arrears report.
 // ---------------------------------------------------------------------------
 
-export const PAGE_SIZE_OPTIONS = [10, 20, 50, 100] as const;
+export const PAGE_SIZE_OPTIONS = [10, 20, 40, 50, 100] as const;
 export type PageSize = (typeof PAGE_SIZE_OPTIONS)[number];
 
 export interface TablePagination<T> {

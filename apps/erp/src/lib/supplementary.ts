@@ -17,6 +17,7 @@
 // common — discourages students banking points for the supplementary).
 
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { YEAR_ROSTER_STATUSES } from "@/lib/class-roster";
 
 export interface SupplementaryEligibleEntry {
   student_id: string;
@@ -32,6 +33,8 @@ export interface SupplementaryEligibleEntry {
   has_attempt: boolean;
   attempt_passed: boolean | null;
   attempt_marks: number | null;
+  /** What the saved retest was out of; it need not match the original paper. */
+  attempt_max_marks: number | null;
 }
 
 export interface SupplementaryEligibleResult {
@@ -139,7 +142,7 @@ export async function buildSupplementaryEligible(
     .from("student_enrollments")
     .select("student_id, roll_number, students(id, full_name, admission_no)")
     .eq("class_id", classId)
-    .eq("status", "active");
+    .in("status", YEAR_ROSTER_STATUSES);
   const studentMeta = new Map<
     string,
     { full_name: string; admission_no: string; roll_number: number | null }
@@ -186,19 +189,20 @@ export async function buildSupplementaryEligible(
   // Pre-existing supplementary attempts
   const { data: attempts } = await supabase
     .from("supplementary_attempts")
-    .select("student_id, subject_id, marks_obtained, passed")
+    .select("student_id, subject_id, marks_obtained, max_marks, passed")
     .eq("parent_exam_type_id", parentExamTypeId)
     .eq("class_id", classId);
   const attemptKey = (sid: string, subId: string) => `${sid}|${subId}`;
   const attemptMap = new Map<
     string,
-    { marks: number; passed: boolean }
+    { marks: number; max: number; passed: boolean }
   >();
   for (const a of attempts ?? []) {
     attemptMap.set(
       attemptKey(a.student_id as string, a.subject_id as string),
       {
         marks: Number(a.marks_obtained),
+        max: Number(a.max_marks),
         passed: Boolean(a.passed),
       }
     );
@@ -254,6 +258,7 @@ export async function buildSupplementaryEligible(
       has_attempt: Boolean(attempt),
       attempt_passed: attempt ? attempt.passed : null,
       attempt_marks: attempt ? attempt.marks : null,
+      attempt_max_marks: attempt ? attempt.max : null,
       _gap: passThresholdMarks - obtained,
     };
     const list = byStudent.get(sid) ?? [];
@@ -322,7 +327,7 @@ export async function buildSupplementaryEligible(
  *     for that (subject × parent exam), in the same units the underlying
  *     row already uses (raw marks).
  *   - When `pass_action = 'use_retest_marks'`: substitute =
- *     attempt.marks_obtained.
+ *     attempt.marks_obtained, scaled to the original paper's maximum.
  *
  * Caller is responsible for fetching attempts + master + per-subject pass
  * thresholds; this function is pure.
@@ -333,6 +338,7 @@ export interface SupplementaryAttemptForSubstitution {
   subject_id: string;
   passed: boolean;
   marks_obtained: number;
+  max_marks: number;
 }
 
 export function applySupplementarySubstitution(
@@ -360,15 +366,15 @@ export function applySupplementarySubstitution(
   return results.map((r) => {
     const a = lookup.get(`${r.exam_type_id}|${r.subject_id}`);
     if (!a) return r;
-    // Audit H8: clamp the substituted mark to the parent exam's max so a
-    // supplementary paper sat at /100 can't poison a /80 row into > 100%.
-    // The DB CHECK on supplementary_attempts.marks_obtained constrains the
-    // attempt against ITS OWN max, not the parent's, so the clamp must
-    // happen here at substitution time.
+    // The retest paper can be out of a different maximum from the original
+    // exam (the entry screen asks for it), so the mark is carried over in
+    // proportion: 16 out of 20 becomes 80 out of 100.
     const sub =
       passAction === "cap_at_pass_mark"
         ? passThresholdLookup(r.subject_id, r.max_marks)
-        : Math.min(a.marks_obtained, r.max_marks);
+        : a.max_marks > 0
+          ? (a.marks_obtained / a.max_marks) * r.max_marks
+          : Math.min(a.marks_obtained, r.max_marks);
     return { ...r, marks_obtained: sub };
   });
 }

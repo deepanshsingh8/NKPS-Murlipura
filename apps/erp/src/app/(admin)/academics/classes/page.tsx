@@ -3,7 +3,9 @@
 import { useEffect, useState, useMemo } from "react";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { Button } from "@nkps/shared/components/ui/button";
-import { Input } from "@nkps/shared/components/ui/input";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { TableSkeleton } from "@/components/admin/TableSkeleton";
 import {
   CLASS_ORDER,
   CLASS_SECTIONS,
@@ -46,6 +48,7 @@ import { describeDependencies } from "@nkps/shared/lib/row-dependencies";
 import { formatClassName } from "@nkps/shared/lib/utils";
 import { teacherOptions } from "@nkps/shared/lib/teacher-options";
 import type { Class, AcademicYear, Teacher, Stream } from "@nkps/shared/types";
+import { ClassSelect } from "@/components/ClassSelect";
 
 type RollSortKey = "name" | "admission_no" | "previous_rank";
 
@@ -203,7 +206,14 @@ export default function AdminClassesPage() {
     const consequence = willRemove
       ? `This also removes ${willRemove}.`
       : "This also removes its subject assignments and timetable.";
-    if (!confirm(`Delete ${label}?\n\n${consequence}\n\nThis cannot be undone.`)) return;
+    if (
+      !(await confirmAction({
+        title: `Delete ${label}?`,
+        description: `${consequence}\n\nThis cannot be undone.`,
+        confirmLabel: "Delete class",
+      }))
+    )
+      return;
 
     const result = await adminApi({
       action: "delete",
@@ -343,11 +353,8 @@ export default function AdminClassesPage() {
       </div>
 
       <div className="erp-table-container p-4 sm:p-6">
-        {loading ? (
-          <div className="flex justify-center py-12">
-            <Loader2 className="h-6 w-6 animate-spin text-gray-400 dark:text-gray-500" />
-          </div>
-        ) : classes.length === 0 ? (
+        <SkeletonHandoff loading={loading} skeleton={<TableSkeleton toolbar columns={6} />}>
+        {() => classes.length === 0 ? (
           <p className="text-center py-12 text-gray-500 dark:text-gray-400">
             No classes found. Add one to get started.
           </p>
@@ -437,6 +444,7 @@ export default function AdminClassesPage() {
           </Table>
           </>
         )}
+        </SkeletonHandoff>
       </div>
 
       {/* Edit Class Dialog */}
@@ -464,18 +472,14 @@ export default function AdminClassesPage() {
             >
               <div className="space-y-1">
                 <Label className="text-xs font-medium">Class Name</Label>
-                <Select value={className} onValueChange={(val) => { if (val) { setClassName(val); if (!SENIOR_CLASSES.includes(val)) setStreamId(""); } }}>
-                  <SelectTrigger className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {CLASS_ORDER.map((name) => (
-                      <SelectItem key={name} value={name}>
-                        {name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <ClassSelect
+                  classes={CLASS_ORDER}
+                  value={className}
+                  onValueChange={(name) => {
+                    setClassName(name);
+                    if (!SENIOR_CLASSES.includes(name)) setStreamId("");
+                  }}
+                />
               </div>
               <div className="space-y-1">
                 <Label className="text-xs font-medium">Section</Label>
@@ -666,18 +670,14 @@ export default function AdminClassesPage() {
             >
               <div className="space-y-1">
                 <Label className="text-xs font-medium">Class Name</Label>
-                <Select value={className} onValueChange={(val) => { if (val) { setClassName(val); if (!SENIOR_CLASSES.includes(val)) setStreamId(""); } }}>
-                  <SelectTrigger className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {CLASS_ORDER.map((name) => (
-                      <SelectItem key={name} value={name}>
-                        {name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <ClassSelect
+                  classes={CLASS_ORDER}
+                  value={className}
+                  onValueChange={(name) => {
+                    setClassName(name);
+                    if (!SENIOR_CLASSES.includes(name)) setStreamId("");
+                  }}
+                />
               </div>
               <div className="space-y-1">
                 <Label className="text-xs font-medium">Section</Label>

@@ -55,10 +55,14 @@ import {
   ClipboardCheck,
 } from "lucide-react";
 import { toast } from "sonner";
-import { formatClassName } from "@nkps/shared/lib/utils";
 import { computeGrade, type GradeBand } from "@/lib/grading";
 import type { Class, Subject } from "@nkps/shared/types";
 import { gradeChip } from "@/lib/grades";
+import { PageHandoff } from "@/components/portal/PageHandoff";
+import { PickerSkeleton, RowsSkeleton } from "@/components/portal/skeletons";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { HoldButton } from "@nkps/shared/components/ui/hold-button";
+import { ClassSelect } from "@/components/ClassSelect";
 
 interface ClassTest {
   id: string;
@@ -508,13 +512,7 @@ export default function TeacherClassTestsPage() {
     }
   }
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-6 w-6 animate-spin" />
-      </div>
-    );
-  }
+  if (loading) return <PageHandoff loading skeleton={<PickerSkeleton fields={2} />} />;
 
   // ── Entry mode (marks grid for activeTest) ─────────────────────────────────
   if (mode === "entry" && activeTest) {
@@ -659,7 +657,7 @@ export default function TeacherClassTestsPage() {
   }
 
   // ── List mode ──────────────────────────────────────────────────────────────
-  return (
+  const content = (
     <div className="space-y-6">
       <div>
         <h1 className="font-heading text-2xl font-bold text-navy-900 dark:text-white">
@@ -678,25 +676,11 @@ export default function TeacherClassTestsPage() {
               <label className="text-sm font-medium text-navy-900 dark:text-white">
                 Class
               </label>
-              <Select
+              <ClassSelect
+                classes={classes}
                 value={selectedClassId}
-                items={classes.map((cls) => ({
-                  value: cls.id,
-                  label: formatClassName(cls),
-                }))}
-                onValueChange={(v) => v && setSelectedClassId(v)}
-              >
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder="Select class" />
-                </SelectTrigger>
-                <SelectContent>
-                  {classes.map((cls) => (
-                    <SelectItem key={cls.id} value={cls.id} label={formatClassName(cls)}>
-                      {formatClassName(cls)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                onValueChange={setSelectedClassId}
+              />
             </div>
             <div className="space-y-2">
               <label className="text-sm font-medium text-navy-900 dark:text-white">
@@ -751,127 +735,125 @@ export default function TeacherClassTestsPage() {
             </Button>
           </CardHeader>
           <CardContent>
-            {loadingTests ? (
-              <div className="flex items-center justify-center py-12">
-                <Loader2 className="h-6 w-6 animate-spin" />
-              </div>
-            ) : tests.length === 0 ? (
-              <div className="text-center py-12 text-gray-400 dark:text-gray-500">
-                <ClipboardCheck className="h-10 w-10 mx-auto mb-3 opacity-50" />
-                <p className="text-sm">No class tests yet for this pair.</p>
-                <p className="text-xs mt-1">
-                  Click &quot;New Test&quot; to create one.
-                </p>
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
-                  <TableFilterSummary
-                    ctl={testTable}
-                    total={tests.length}
-                    shown={testTable.rows.length}
-                    className="mb-0 mr-auto"
-            />
-                  <TableExportButton
-                    ctl={testTable}
-                    filename="class-tests"
-                    title="Class Tests"
-                    featureKey="class_tests"
-                  />
+            <SkeletonHandoff loading={loadingTests} skeleton={<RowsSkeleton />}>
+              {tests.length === 0 ? (
+                <div className="text-center py-12 text-gray-400 dark:text-gray-500">
+                  <ClipboardCheck className="h-10 w-10 mx-auto mb-3 opacity-50" />
+                  <p className="text-sm">No class tests yet for this pair.</p>
+                  <p className="text-xs mt-1">
+                    Click &quot;New Test&quot; to create one.
+                  </p>
                 </div>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <SortFilterHead ctl={testTable} col="name" />
-                      <SortFilterHead ctl={testTable} col="date" className="w-32" />
-                      <SortFilterHead ctl={testTable} col="max" className="w-24" />
-                      <SortFilterHead ctl={testTable} col="weight" className="w-24" />
-                      <SortFilterHead ctl={testTable} col="status" className="w-28" />
-                      <TableHead className="w-[260px] text-right">Actions</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {testTable.rows.length === 0 && (
+              ) : (
+                <div className="overflow-x-auto">
+                  <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
+                    <TableFilterSummary
+                      ctl={testTable}
+                      total={tests.length}
+                      shown={testTable.rows.length}
+                      className="mb-0 mr-auto"
+              />
+                    <TableExportButton
+                      ctl={testTable}
+                      filename="class-tests"
+                      title="Class Tests"
+                      featureKey="class_tests"
+                    />
+                  </div>
+                  <Table>
+                    <TableHeader>
                       <TableRow>
-                        <TableCell colSpan={6} className="py-10 text-center text-gray-500 dark:text-gray-400">
-                          No tests match the column filters.
-                        </TableCell>
+                        <SortFilterHead ctl={testTable} col="name" />
+                        <SortFilterHead ctl={testTable} col="date" className="w-32" />
+                        <SortFilterHead ctl={testTable} col="max" className="w-24" />
+                        <SortFilterHead ctl={testTable} col="weight" className="w-24" />
+                        <SortFilterHead ctl={testTable} col="status" className="w-28" />
+                        <TableHead className="w-[260px] text-right">Actions</TableHead>
                       </TableRow>
-                    )}
-                    {testTable.rows.map((t) => (
-                      <TableRow key={t.id}>
-                        <TableCell className="font-medium">{t.name}</TableCell>
-                        <TableCell className="text-sm text-gray-500 dark:text-gray-400">
-                          {formatDateShort(t.test_date)}
-                        </TableCell>
-                        <TableCell>{t.max_marks}</TableCell>
-                        <TableCell>
-                          {t.weightage === null ? "—" : `${t.weightage}%`}
-                        </TableCell>
-                        <TableCell>
-                          <Badge
-                            variant="outline"
-                            className={
-                              t.is_published
-                                ? "bg-green-50 dark:bg-green-950/30 text-green-700 dark:text-green-400 border-green-200 dark:border-green-800"
-                                : "text-gray-500 dark:text-gray-400"
-                            }
-                          >
-                            {t.is_published ? "Published" : "Draft"}
-                          </Badge>
-                        </TableCell>
-                        <TableCell>
-                          <div className="flex items-center justify-end gap-1.5">
-                            <Button
-                              type="button"
+                    </TableHeader>
+                    <TableBody>
+                      {testTable.rows.length === 0 && (
+                        <TableRow>
+                          <TableCell colSpan={6} className="py-10 text-center text-gray-500 dark:text-gray-400">
+                            No tests match the column filters.
+                          </TableCell>
+                        </TableRow>
+                      )}
+                      {testTable.rows.map((t) => (
+                        <TableRow key={t.id}>
+                          <TableCell className="font-medium">{t.name}</TableCell>
+                          <TableCell className="text-sm text-gray-500 dark:text-gray-400">
+                            {formatDateShort(t.test_date)}
+                          </TableCell>
+                          <TableCell>{t.max_marks}</TableCell>
+                          <TableCell>
+                            {t.weightage === null ? "—" : `${t.weightage}%`}
+                          </TableCell>
+                          <TableCell>
+                            <Badge
                               variant="outline"
-                              size="sm"
-                              onClick={() => openMarksEntry(t)}
+                              className={
+                                t.is_published
+                                  ? "bg-green-50 dark:bg-green-950/30 text-green-700 dark:text-green-400 border-green-200 dark:border-green-800"
+                                  : "text-gray-500 dark:text-gray-400"
+                              }
                             >
-                              Enter Marks
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon-sm"
-                              onClick={() => togglePublish(t)}
-                              title={t.is_published ? "Unpublish" : "Publish"}
-                            >
-                              {t.is_published ? (
-                                <EyeOff className="h-4 w-4" />
-                              ) : (
-                                <Eye className="h-4 w-4" />
-                              )}
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon-sm"
-                              onClick={() => openEditDialog(t)}
-                              title="Edit"
-                            >
-                              <Pencil className="h-4 w-4" />
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon-sm"
-                              onClick={() => {
-                                setDeletingTest(t);
-                                setDeleteDialogOpen(true);
-                              }}
-                              title="Delete"
-                            >
-                              <Trash2 className="h-4 w-4 text-red-500" />
-                            </Button>
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              </div>
-            )}
+                              {t.is_published ? "Published" : "Draft"}
+                            </Badge>
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex items-center justify-end gap-1.5">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() => openMarksEntry(t)}
+                              >
+                                Enter Marks
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                onClick={() => togglePublish(t)}
+                                title={t.is_published ? "Unpublish" : "Publish"}
+                              >
+                                {t.is_published ? (
+                                  <EyeOff className="h-4 w-4" />
+                                ) : (
+                                  <Eye className="h-4 w-4" />
+                                )}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                onClick={() => openEditDialog(t)}
+                                title="Edit"
+                              >
+                                <Pencil className="h-4 w-4" />
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                onClick={() => {
+                                  setDeletingTest(t);
+                                  setDeleteDialogOpen(true);
+                                }}
+                                title="Delete"
+                              >
+                                <Trash2 className="h-4 w-4 text-red-500" />
+                              </Button>
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              )}
+            </SkeletonHandoff>
           </CardContent>
         </Card>
       )}
@@ -957,19 +939,19 @@ export default function TeacherClassTestsPage() {
               ? `This will delete "${deletingTest.name}" and all marks recorded for it. This cannot be undone.`
               : ""}
           </p>
-          <DialogFooter>
+          <DialogFooter className="sm:items-center">
+            <p className="text-center text-xs text-gray-500 sm:mr-auto sm:text-left dark:text-gray-400">
+              Press and hold to delete
+            </p>
             <DialogClose render={<Button variant="outline" />}>Cancel</DialogClose>
-            <Button
-              onClick={confirmDelete}
-              disabled={saving}
-              className="bg-red-600 text-white hover:bg-red-700"
-            >
-              {saving ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : null}
-              Delete
-            </Button>
+            <HoldButton onConfirm={confirmDelete} disabled={saving}>
+              {saving ? "Deleting…" : "Delete"}
+            </HoldButton>
           </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>
   );
+
+  return <PageHandoff skeleton={<PickerSkeleton fields={2} />}>{content}</PageHandoff>;
 }

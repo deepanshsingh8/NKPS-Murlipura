@@ -1,3 +1,4 @@
+import { YEAR_ROSTER_STATUSES } from "@/lib/class-roster";
 import { NextRequest, NextResponse } from "next/server";
 import { verifyAdmin } from "@nkps/shared/lib/verify-admin";
 import { computeFinalResult } from "@/lib/final-result";
@@ -35,19 +36,19 @@ export async function GET(request: NextRequest, context: RouteContext) {
   }
 
   // Enrollment guard: student must be in the master's class for the master's
-  // academic year (active enrollment only).
+  // academic year and not have left.
   const { data: enrollment } = await admin
     .from("student_enrollments")
     .select("id, roll_number")
     .eq("student_id", studentId)
     .eq("class_id", master.class_id)
     .eq("academic_year_id", master.academic_year_id)
-    .eq("status", "active")
+    .in("status", YEAR_ROSTER_STATUSES)
     .maybeSingle();
   if (!enrollment) {
     return NextResponse.json(
       {
-        error: "Student is not actively enrolled in this class for the master's academic year",
+        error: "Student is not on this class's roll for the master's academic year",
         code: "STUDENT_NOT_ENROLLED",
       },
       { status: 400 }

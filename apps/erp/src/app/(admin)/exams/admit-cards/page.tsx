@@ -29,7 +29,11 @@ import {
   SelectValue,
 } from "@nkps/shared/components/ui/select";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@nkps/shared/components/ui/tabs";
+import { Switch } from "@nkps/shared/components/ui/switch";
+import { HoldButton } from "@nkps/shared/components/ui/hold-button";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import { AdmitCardGenerateTab } from "@/components/AdmitCardGenerateTab";
+import { ExamPageHeader } from "@/components/exams/ExamPageHeader";
 import {
   Plus,
   Pencil,
@@ -41,6 +45,7 @@ import {
   IdCard,
 } from "lucide-react";
 import { toast } from "sonner";
+import { Bone, FieldBones } from "@/components/exams/Bones";
 
 type Orientation = "portrait" | "landscape";
 
@@ -239,145 +244,142 @@ export default function AdmitCardsPage() {
     }
   };
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-6 w-6 animate-spin" />
-      </div>
-    );
-  }
-
   const deleteCandidates = deleteTarget
     ? templates.filter((t) => t.id !== deleteTarget.id)
     : [];
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="font-heading text-2xl font-bold text-navy-900 dark:text-white">
-          Admit Cards
-        </h1>
-        <p className="text-gray-500 dark:text-gray-400 mt-1">
-          Reusable admit card templates + per-student PDF generation. Pick a
-          class and exam in the Generate tab to create admit cards.
-        </p>
-      </div>
+      <ExamPageHeader
+        title="Admit Cards"
+        description="Print cards for a whole class or a few students. How a card looks is set under Templates."
+      />
 
-      <Tabs defaultValue="templates">
-        <TabsList>
-          <TabsTrigger value="templates">
-            Templates ({templates.length})
-          </TabsTrigger>
-          <TabsTrigger value="generate">Generate</TabsTrigger>
-        </TabsList>
+      <SkeletonHandoff loading={loading} skeleton={<AdmitCardBones />}>
+        {() => (
+          <Tabs
+            // Printing is the everyday job; templates are set up once. Until
+            // one exists there is nothing to print with, so start there.
+            defaultValue={
+              templates.some((t) => t.is_active) ? "generate" : "templates"
+            }
+          >
+            <TabsList>
+              <TabsTrigger value="generate">Generate</TabsTrigger>
+              <TabsTrigger value="templates">
+                Templates ({templates.length})
+              </TabsTrigger>
+            </TabsList>
 
-        <TabsContent value="templates" className="mt-4 space-y-3">
-          <div className="flex justify-end">
-            <Button
-              onClick={openCreate}
-              className="bg-navy-900 text-white hover:bg-navy-900/90"
-            >
-              <Plus className="h-4 w-4 mr-2" />
-              New Template
-            </Button>
-          </div>
+            <TabsContent value="templates" className="mt-4 space-y-3">
+              <div className="flex justify-end">
+                <Button
+                  onClick={openCreate}
+                  className="bg-navy-900 text-white hover:bg-navy-900/90"
+                >
+                  <Plus className="h-4 w-4 mr-2" />
+                  New Template
+                </Button>
+              </div>
 
-          {templates.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-gray-300 dark:border-gray-700 p-10 text-center">
-              <IdCard className="h-8 w-8 mx-auto mb-3 text-gray-400" />
-              <p className="text-sm text-gray-500">
-                No admit card templates yet. Click{" "}
-                <span className="font-medium">New Template</span> to create
-                one.
-              </p>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-              {templates.map((t) => {
-                const activeFields = FIELD_TOGGLES.filter(
-                  (f) => (t[f.key] as boolean) === true
-                );
-                return (
-                  <Card
-                    key={t.id}
-                    className="bg-white dark:bg-card rounded-2xl"
-                  >
-                    <CardHeader className="pb-3">
-                      <div className="flex items-start justify-between gap-2">
-                        <CardTitle className="text-base font-heading flex items-center gap-2 flex-wrap">
-                          {t.name}
-                          {t.is_default && (
-                            <Badge className="bg-gold-500/15 text-gold-700 dark:text-gold-400 border-gold-500/30">
-                              <Star className="h-3 w-3 mr-1 fill-current" />
-                              Default
-                            </Badge>
-                          )}
-                          {!t.is_active && (
-                            <Badge variant="outline" className="text-[10px]">
-                              Inactive
-                            </Badge>
-                          )}
-                        </CardTitle>
-                      </div>
-                      <p className="text-xs text-gray-500 capitalize">
-                        {t.orientation} · {activeFields.length} fields shown
-                      </p>
-                    </CardHeader>
-                    <CardContent className="pt-0 space-y-3">
-                      <div className="flex flex-wrap gap-1.5">
-                        {activeFields.slice(0, 6).map((f) => (
-                          <Badge
-                            key={f.key}
-                            variant="outline"
-                            className="text-[10px]"
-                          >
-                            {f.label}
-                          </Badge>
-                        ))}
-                        {activeFields.length > 6 && (
-                          <Badge variant="outline" className="text-[10px]">
-                            +{activeFields.length - 6} more
-                          </Badge>
-                        )}
-                      </div>
-                      <div className="flex gap-2">
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => openEdit(t)}
-                          className="flex-1"
-                        >
-                          <Pencil className="h-3.5 w-3.5 mr-1.5" />
-                          Edit
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => setDeleteTarget(t)}
-                          className="text-red-600 dark:text-red-400 border-red-200 hover:bg-red-50 dark:border-red-900 dark:hover:bg-red-950/30"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </Button>
-                      </div>
-                    </CardContent>
-                  </Card>
-                );
-              })}
-            </div>
-          )}
-        </TabsContent>
+              {templates.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-gray-300 dark:border-gray-700 p-10 text-center">
+                  <IdCard className="h-8 w-8 mx-auto mb-3 text-gray-400" />
+                  <p className="text-sm text-gray-500">
+                    No admit card templates yet. Click{" "}
+                    <span className="font-medium">New Template</span> to create
+                    one.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                  {templates.map((t) => {
+                    const activeFields = FIELD_TOGGLES.filter(
+                      (f) => (t[f.key] as boolean) === true
+                    );
+                    return (
+                      <Card
+                        key={t.id}
+                        className="bg-white dark:bg-card rounded-2xl"
+                      >
+                        <CardHeader className="pb-3">
+                          <div className="flex items-start justify-between gap-2">
+                            <CardTitle className="text-base font-heading flex items-center gap-2 flex-wrap">
+                              {t.name}
+                              {t.is_default && (
+                                <Badge className="bg-gold-500/15 text-gold-700 dark:text-gold-400 border-gold-500/30">
+                                  <Star className="h-3 w-3 mr-1 fill-current" />
+                                  Default
+                                </Badge>
+                              )}
+                              {!t.is_active && (
+                                <Badge variant="outline" className="text-[10px]">
+                                  Inactive
+                                </Badge>
+                              )}
+                            </CardTitle>
+                          </div>
+                          <p className="text-xs text-gray-500 capitalize">
+                            {t.orientation} · {activeFields.length} fields shown
+                          </p>
+                        </CardHeader>
+                        <CardContent className="pt-0 space-y-3">
+                          <div className="flex flex-wrap gap-1.5">
+                            {activeFields.slice(0, 6).map((f) => (
+                              <Badge
+                                key={f.key}
+                                variant="outline"
+                                className="text-[10px]"
+                              >
+                                {f.label}
+                              </Badge>
+                            ))}
+                            {activeFields.length > 6 && (
+                              <Badge variant="outline" className="text-[10px]">
+                                +{activeFields.length - 6} more
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="flex gap-2">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => openEdit(t)}
+                              className="flex-1"
+                            >
+                              <Pencil className="h-3.5 w-3.5 mr-1.5" />
+                              Edit
+                            </Button>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => setDeleteTarget(t)}
+                              className="text-red-600 dark:text-red-400 border-red-200 hover:bg-red-50 dark:border-red-900 dark:hover:bg-red-950/30"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
+                        </CardContent>
+                      </Card>
+                    );
+                  })}
+                </div>
+              )}
+            </TabsContent>
 
-        <TabsContent value="generate" className="mt-4">
-          <AdmitCardGenerateTab
-            templates={templates.map((t) => ({
-              id: t.id,
-              name: t.name,
-              is_default: t.is_default,
-              is_active: t.is_active,
-            }))}
-          />
-        </TabsContent>
-      </Tabs>
+            <TabsContent value="generate" className="mt-4">
+              <AdmitCardGenerateTab
+                templates={templates.map((t) => ({
+                  id: t.id,
+                  name: t.name,
+                  is_default: t.is_default,
+                  is_active: t.is_active,
+                }))}
+              />
+            </TabsContent>
+          </Tabs>
+        )}
+      </SkeletonHandoff>
 
       {editing && (
         <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
@@ -551,10 +553,10 @@ export default function AdmitCardsPage() {
 
               <div className="flex flex-wrap gap-4 pt-2">
                 <label className="flex items-center gap-2 text-sm cursor-pointer">
-                  <Checkbox
+                  <Switch
                     checked={editing.is_default}
                     onCheckedChange={(v) =>
-                      setEditing({ ...editing, is_default: Boolean(v) })
+                      setEditing({ ...editing, is_default: v })
                     }
                     disabled={
                       editing.is_default && !isCreating
@@ -563,10 +565,10 @@ export default function AdmitCardsPage() {
                   Set as default template
                 </label>
                 <label className="flex items-center gap-2 text-sm cursor-pointer">
-                  <Checkbox
+                  <Switch
                     checked={editing.is_active}
                     onCheckedChange={(v) =>
-                      setEditing({ ...editing, is_active: Boolean(v) })
+                      setEditing({ ...editing, is_active: v })
                     }
                   />
                   Active
@@ -654,21 +656,37 @@ export default function AdmitCardsPage() {
               >
                 Cancel
               </Button>
-              <Button
-                onClick={confirmDelete}
+              <HoldButton
+                onConfirm={confirmDelete}
                 disabled={
                   saving ||
                   (deleteTarget.is_default && !promoteCandidate)
                 }
-                className="bg-red-600 text-white hover:bg-red-700"
               >
-                {saving && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
+                {saving && <Loader2 className="mr-2 inline-block h-4 w-4 animate-spin" />}
                 {deleteTarget.is_default ? "Promote & Delete" : "Delete"}
-              </Button>
+              </HoldButton>
             </DialogFooter>
           </DialogContent>
         </Dialog>
       )}
+    </div>
+  );
+}
+
+/** Opens on Generate for any school that has a template, so it is that tab. */
+function AdmitCardBones() {
+  return (
+    <div className="space-y-6">
+      <Bone className="h-9 w-56 rounded-lg" />
+      <div className="flex flex-col gap-3 rounded-2xl border border-gray-200 bg-white p-3 sm:flex-row sm:p-4 dark:border-border dark:bg-card">
+        {Array.from({ length: 3 }, (_, i) => (
+          <div key={i} className="sm:w-56">
+            <FieldBones />
+          </div>
+        ))}
+      </div>
+      <Bone className="h-28 rounded-2xl" />
     </div>
   );
 }

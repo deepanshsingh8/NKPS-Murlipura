@@ -13,7 +13,14 @@ const bandSchema = z.object({
 const patchSchema = z.object({
   name: z.string().min(1).optional(),
   is_default: z.boolean().optional(),
-  bands: z.array(bandSchema).min(1).optional(),
+  bands: z
+    .array(bandSchema)
+    .min(1)
+    .refine(
+      (bands) => bands.every((b) => b.min_pct <= b.max_pct),
+      "Each grade's lowest percentage must not be above its highest"
+    )
+    .optional(),
 });
 
 type RouteContext = { params: Promise<{ id: string }> };
@@ -83,21 +90,36 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
     return NextResponse.json({ error: "Failed to update grade scale" }, { status: 500 });
   }
 
-  // If bands supplied, replace them wholesale (simplest correct semantics
-  // for the two-panel editor UI).
+  // Replace the bands: add the new ones first, then remove the old. The other
+  // way round, a failed insert leaves the scale with no grades at all and
+  // every report card that uses it prints blanks.
   if (parsed.data.bands) {
-    await admin.from("grade_bands").delete().eq("grade_scale_id", id);
-    const bandRows = parsed.data.bands.map((b, idx) => ({
-      grade_scale_id: id,
-      label: b.label,
-      min_pct: b.min_pct,
-      max_pct: b.max_pct,
-      remark: b.remark ?? null,
-      sort_order: b.sort_order ?? idx,
-    }));
-    const { error: bandErr } = await admin.from("grade_bands").insert(bandRows);
-    if (bandErr) {
-      console.error("[grade-scales.PATCH] bands replace:", bandErr);
+    const { data: oldBands, error: oldErr } = await admin
+      .from("grade_bands")
+      .select("id")
+      .eq("grade_scale_id", id);
+    const { error: bandErr } = oldErr
+      ? { error: oldErr }
+      : await admin.from("grade_bands").insert(
+          parsed.data.bands.map((b, idx) => ({
+            grade_scale_id: id,
+            label: b.label,
+            min_pct: b.min_pct,
+            max_pct: b.max_pct,
+            remark: b.remark ?? null,
+            sort_order: b.sort_order ?? idx,
+          }))
+        );
+    const { error: cleanupErr } =
+      bandErr || !oldBands?.length
+        ? { error: null }
+        : await admin
+            .from("grade_bands")
+            .delete()
+            .in("id", oldBands.map((b) => b.id as string));
+    const failed = bandErr ?? cleanupErr;
+    if (failed) {
+      console.error("[grade-scales.PATCH] bands replace:", failed);
       return NextResponse.json({ error: "Failed to update grade bands" }, { status: 500 });
     }
   }

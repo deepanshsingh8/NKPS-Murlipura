@@ -18,8 +18,10 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@nkps/shared/components/ui/select";
+import { GlideIndicator } from "@nkps/shared/components/ui/glide-indicator";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
+import { useUnsavedChanges } from "@/components/exams/ExamScope";
 import { SUPPORTED_PASS_CRITERIA_TYPES } from "@/lib/final-result";
 import type {
   ResultMaster,
@@ -78,6 +80,8 @@ export function BasicRulesTab({
       form.pass_criteria_config,
       baseline.pass_criteria_config
     );
+
+  useUnsavedChanges(dirty);
 
   const unit = form.pass_mark_mode === "percentage" ? "%" : "marks";
 
@@ -166,10 +170,14 @@ export function BasicRulesTab({
           <div className="space-y-1.5">
             <Label className="text-xs font-medium">Pass mark mode</Label>
             <div
-              className="inline-flex rounded-lg border border-gray-200 dark:border-border p-[3px] bg-gray-50 dark:bg-muted/40 h-10"
+              className="relative isolate inline-flex rounded-lg border border-gray-200 dark:border-border p-[3px] bg-gray-50 dark:bg-muted/40 h-10"
               role="radiogroup"
               aria-label="Pass mark mode"
             >
+              <GlideIndicator
+                activeKey={form.pass_mark_mode}
+                className="rounded-md bg-white shadow-sm dark:bg-background"
+              />
               {(
                 [
                   { v: "percentage", label: "Percentage" },
@@ -183,6 +191,7 @@ export function BasicRulesTab({
                     type="button"
                     role="radio"
                     aria-checked={active}
+                    data-glide-active={active || undefined}
                     onClick={() =>
                       setForm((prev) => ({
                         ...prev,
@@ -192,7 +201,7 @@ export function BasicRulesTab({
                     className={[
                       "px-3 text-sm rounded-md transition-colors",
                       active
-                        ? "bg-white dark:bg-background shadow-sm text-navy-900 dark:text-white font-medium"
+                        ? "text-navy-900 dark:text-white font-medium"
                         : "text-gray-500 hover:text-navy-900 dark:hover:text-white",
                     ].join(" ")}
                   >

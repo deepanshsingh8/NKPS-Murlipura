@@ -5,7 +5,6 @@ import { adminFetch } from "@nkps/shared/lib/admin-api";
 import { Button } from "@nkps/shared/components/ui/button";
 import { Input } from "@nkps/shared/components/ui/input";
 import { Label } from "@nkps/shared/components/ui/label";
-import { Checkbox } from "@nkps/shared/components/ui/checkbox";
 import { Card, CardContent, CardHeader, CardTitle } from "@nkps/shared/components/ui/card";
 import {
   Select,
@@ -14,8 +13,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@nkps/shared/components/ui/select";
+import { Switch } from "@nkps/shared/components/ui/switch";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import { Loader2, Save, X, Plus } from "lucide-react";
 import { toast } from "sonner";
+import { Bone, FieldBones } from "@/components/exams/Bones";
 
 const TEMPLATE_OPTIONS: { value: string; label: string; hint: string }[] = [
   { value: "report_card", label: "Report Card", hint: "Student PDF report card" },
@@ -235,181 +237,179 @@ export default function HeaderFooterPage() {
         </div>
       </div>
 
-      {loading ? (
-        <div className="flex items-center justify-center h-40">
-          <Loader2 className="h-6 w-6 animate-spin" />
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <Card className="bg-white dark:bg-card rounded-2xl">
-            <CardHeader>
-              <CardTitle className="text-base font-heading">Header</CardTitle>
-              <p className="text-xs text-gray-500">
-                Appears at the top of every PDF page.
-              </p>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <div className="space-y-1">
-                <Label className="text-xs font-medium">School Name</Label>
-                <Input
-                  value={header.school_name}
-                  onChange={(e) =>
-                    setHeader({ ...header, school_name: e.target.value })
-                  }
-                />
-              </div>
-              <div className="space-y-1">
-                <Label className="text-xs font-medium">Address Line</Label>
-                <Input
-                  value={header.address_line}
-                  onChange={(e) =>
-                    setHeader({ ...header, address_line: e.target.value })
-                  }
-                  placeholder="Full address on one line"
-                />
-              </div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <Label className="text-xs font-medium">Affiliation</Label>
-                  <Input
-                    value={header.affiliation}
-                    onChange={(e) =>
-                      setHeader({ ...header, affiliation: e.target.value })
-                    }
-                    placeholder="e.g. CBSE"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label className="text-xs font-medium">Affiliation No.</Label>
-                  <Input
-                    value={header.affiliation_number}
-                    onChange={(e) =>
-                      setHeader({
-                        ...header,
-                        affiliation_number: e.target.value,
-                      })
-                    }
-                    placeholder="e.g. 1730406"
-                  />
-                </div>
-              </div>
-              <div className="space-y-1">
-                <Label className="text-xs font-medium">Logo URL</Label>
-                <Input
-                  value={header.logo_url}
-                  onChange={(e) =>
-                    setHeader({ ...header, logo_url: e.target.value })
-                  }
-                  placeholder="/images/logo.png or https://..."
-                />
-                <p className="text-[10px] text-gray-500">
-                  Relative paths are served from /public; absolute URLs work
-                  too. Report card currently reads the local logo file directly
-                  — URL here is reserved for future PDFs.
+      <SkeletonHandoff loading={loading} skeleton={<TemplateBones />}>
+        {() => (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <Card className="bg-white dark:bg-card rounded-2xl">
+              <CardHeader>
+                <CardTitle className="text-base font-heading">Header</CardTitle>
+                <p className="text-xs text-gray-500">
+                  Appears at the top of every PDF page.
                 </p>
-              </div>
-              <div className="space-y-1">
-                <Label className="text-xs font-medium">Motto (optional)</Label>
-                <Input
-                  value={header.motto}
-                  onChange={(e) =>
-                    setHeader({ ...header, motto: e.target.value })
-                  }
-                  placeholder="Optional tagline"
-                />
-              </div>
-              <label className="flex items-center gap-2 text-sm cursor-pointer pt-1">
-                <Checkbox
-                  checked={header.is_active}
-                  onCheckedChange={(v) =>
-                    setHeader({ ...header, is_active: Boolean(v) })
-                  }
-                />
-                Active (apply on next PDF render)
-              </label>
-            </CardContent>
-          </Card>
-
-          <Card className="bg-white dark:bg-card rounded-2xl">
-            <CardHeader>
-              <CardTitle className="text-base font-heading">Footer</CardTitle>
-              <p className="text-xs text-gray-500">
-                Appears at the bottom of every PDF page. &quot;Generated on&quot;
-                timestamp is always rendered; additional text and signature
-                blocks are configured here.
-              </p>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <div className="space-y-1">
-                <Label className="text-xs font-medium">Disclaimer</Label>
-                <Input
-                  value={footer.disclaimer_text}
-                  onChange={(e) =>
-                    setFooter({ ...footer, disclaimer_text: e.target.value })
-                  }
-                  placeholder="Shown below the generation timestamp"
-                />
-              </div>
-              <label className="flex items-center gap-2 text-sm cursor-pointer pt-1">
-                <Checkbox
-                  checked={footer.show_signatures}
-                  onCheckedChange={(v) =>
-                    setFooter({ ...footer, show_signatures: Boolean(v) })
-                  }
-                />
-                Show signature blocks
-              </label>
-              {footer.show_signatures && (
-                <div className="space-y-2">
-                  <Label className="text-xs font-medium">
-                    Signature labels
-                  </Label>
-                  <div className="space-y-1.5">
-                    {footer.signature_labels.map((label, i) => (
-                      <div key={i} className="flex items-center gap-2">
-                        <Input
-                          value={label}
-                          onChange={(e) => updateSigLabel(i, e.target.value)}
-                          className="h-9"
-                          placeholder="e.g. Class Teacher"
-                        />
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon"
-                          onClick={() => removeSigLabel(i)}
-                          aria-label="Remove signature label"
-                          className="h-9 w-9 text-red-600 dark:text-red-400"
-                        >
-                          <X className="h-4 w-4" />
-                        </Button>
-                      </div>
-                    ))}
-                  </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={addSigLabel}
-                  >
-                    <Plus className="h-3.5 w-3.5 mr-1" />
-                    Add signature slot
-                  </Button>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <div className="space-y-1">
+                  <Label className="text-xs font-medium">School Name</Label>
+                  <Input
+                    value={header.school_name}
+                    onChange={(e) =>
+                      setHeader({ ...header, school_name: e.target.value })
+                    }
+                  />
                 </div>
-              )}
-              <label className="flex items-center gap-2 text-sm cursor-pointer pt-1">
-                <Checkbox
-                  checked={footer.is_active}
-                  onCheckedChange={(v) =>
-                    setFooter({ ...footer, is_active: Boolean(v) })
-                  }
-                />
-                Active (apply on next PDF render)
-              </label>
-            </CardContent>
-          </Card>
-        </div>
-      )}
+                <div className="space-y-1">
+                  <Label className="text-xs font-medium">Address Line</Label>
+                  <Input
+                    value={header.address_line}
+                    onChange={(e) =>
+                      setHeader({ ...header, address_line: e.target.value })
+                    }
+                    placeholder="Full address on one line"
+                  />
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <Label className="text-xs font-medium">Affiliation</Label>
+                    <Input
+                      value={header.affiliation}
+                      onChange={(e) =>
+                        setHeader({ ...header, affiliation: e.target.value })
+                      }
+                      placeholder="e.g. CBSE"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs font-medium">Affiliation No.</Label>
+                    <Input
+                      value={header.affiliation_number}
+                      onChange={(e) =>
+                        setHeader({
+                          ...header,
+                          affiliation_number: e.target.value,
+                        })
+                      }
+                      placeholder="e.g. 1730406"
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-xs font-medium">Logo URL</Label>
+                  <Input
+                    value={header.logo_url}
+                    onChange={(e) =>
+                      setHeader({ ...header, logo_url: e.target.value })
+                    }
+                    placeholder="/images/logo.png or https://..."
+                  />
+                  <p className="text-[10px] text-gray-500">
+                    Relative paths are served from /public; absolute URLs work
+                    too. Report card currently reads the local logo file directly
+                    — URL here is reserved for future PDFs.
+                  </p>
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-xs font-medium">Motto (optional)</Label>
+                  <Input
+                    value={header.motto}
+                    onChange={(e) =>
+                      setHeader({ ...header, motto: e.target.value })
+                    }
+                    placeholder="Optional tagline"
+                  />
+                </div>
+                <label className="flex items-center gap-2 text-sm cursor-pointer pt-1">
+                  <Switch
+                    checked={header.is_active}
+                    onCheckedChange={(v) =>
+                      setHeader({ ...header, is_active: v })
+                    }
+                  />
+                  Active (apply on next PDF render)
+                </label>
+              </CardContent>
+            </Card>
+
+            <Card className="bg-white dark:bg-card rounded-2xl">
+              <CardHeader>
+                <CardTitle className="text-base font-heading">Footer</CardTitle>
+                <p className="text-xs text-gray-500">
+                  Appears at the bottom of every PDF page. &quot;Generated on&quot;
+                  timestamp is always rendered; additional text and signature
+                  blocks are configured here.
+                </p>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <div className="space-y-1">
+                  <Label className="text-xs font-medium">Disclaimer</Label>
+                  <Input
+                    value={footer.disclaimer_text}
+                    onChange={(e) =>
+                      setFooter({ ...footer, disclaimer_text: e.target.value })
+                    }
+                    placeholder="Shown below the generation timestamp"
+                  />
+                </div>
+                <label className="flex items-center gap-2 text-sm cursor-pointer pt-1">
+                  <Switch
+                    checked={footer.show_signatures}
+                    onCheckedChange={(v) =>
+                      setFooter({ ...footer, show_signatures: v })
+                    }
+                  />
+                  Show signature blocks
+                </label>
+                {footer.show_signatures && (
+                  <div className="space-y-2">
+                    <Label className="text-xs font-medium">
+                      Signature labels
+                    </Label>
+                    <div className="space-y-1.5">
+                      {footer.signature_labels.map((label, i) => (
+                        <div key={i} className="flex items-center gap-2">
+                          <Input
+                            value={label}
+                            onChange={(e) => updateSigLabel(i, e.target.value)}
+                            className="h-9"
+                            placeholder="e.g. Class Teacher"
+                          />
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            onClick={() => removeSigLabel(i)}
+                            aria-label="Remove signature label"
+                            className="h-9 w-9 text-red-600 dark:text-red-400"
+                          >
+                            <X className="h-4 w-4" />
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={addSigLabel}
+                    >
+                      <Plus className="h-3.5 w-3.5 mr-1" />
+                      Add signature slot
+                    </Button>
+                  </div>
+                )}
+                <label className="flex items-center gap-2 text-sm cursor-pointer pt-1">
+                  <Switch
+                    checked={footer.is_active}
+                    onCheckedChange={(v) =>
+                      setFooter({ ...footer, is_active: v })
+                    }
+                  />
+                  Active (apply on next PDF render)
+                </label>
+              </CardContent>
+            </Card>
+          </div>
+        )}
+      </SkeletonHandoff>
 
       <div className="flex justify-end">
         <Button
@@ -425,6 +425,26 @@ export default function HeaderFooterPage() {
           Save Template
         </Button>
       </div>
+    </div>
+  );
+}
+
+function TemplateBones() {
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      {[5, 3].map((fields) => (
+        <Card key={fields} className="bg-white dark:bg-card rounded-2xl">
+          <CardHeader>
+            <Bone className="h-5 w-24" />
+            <Bone className="h-3 w-56" />
+          </CardHeader>
+          <CardContent className="space-y-3">
+            {Array.from({ length: fields }, (_, i) => (
+              <FieldBones key={i} />
+            ))}
+          </CardContent>
+        </Card>
+      ))}
     </div>
   );
 }

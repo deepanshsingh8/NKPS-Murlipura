@@ -28,13 +28,17 @@ import {
 } from "@nkps/shared/components/ui/data-table";
 import { TableExportButton } from "@nkps/shared/components/ui/table-export-button";
 import { Card, CardContent } from "@nkps/shared/components/ui/card";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { Switch } from "@nkps/shared/components/ui/switch";
 import { toast } from "sonner";
 import { Plus, Trash2, Pencil, Loader2, CalendarDays } from "lucide-react";
 import { adminApi } from "@nkps/shared/lib/admin-api";
-import { formatClassName } from "@nkps/shared/lib/utils";
 import { EVENT_TYPE_LABELS, EVENT_TYPE_COLORS } from "@nkps/shared/lib/constants/calendar";
 import type { CalendarEvent, CalendarEventType } from "@nkps/shared/types";
 import { NativeSelect } from "@nkps/shared/components/ui/native-select";
+import { TableSkeleton } from "@/components/admin/TableSkeleton";
+import { ClassSelect } from "@/components/ClassSelect";
 
 const EVENT_TYPES: CalendarEventType[] = [
   "exam",
@@ -179,7 +183,14 @@ export default function AdminCalendarPage() {
   };
 
   const handleDelete = async (id: string) => {
-    if (!confirm("Delete this event? This cannot be undone.")) return;
+    if (
+      !(await confirmAction({
+        title: "Delete this event?",
+        description: "This cannot be undone.",
+        confirmLabel: "Delete event",
+      }))
+    )
+      return;
 
     const result = await adminApi({
       action: "delete",
@@ -364,99 +375,100 @@ export default function AdminCalendarPage() {
 
       <Card className="bg-white dark:bg-card rounded-2xl shadow-sm">
         <CardContent>
-          {loading ? (
-            <div className="flex justify-center py-12">
-              <Loader2 className="h-6 w-6 animate-spin text-navy-900 dark:text-white" />
-            </div>
-          ) : events.length === 0 ? (
-            <div className="text-center py-12 text-gray-400 dark:text-gray-500">
-              <CalendarDays className="h-10 w-10 mx-auto mb-3 opacity-50" />
-              <p className="text-sm">No events found.</p>
-            </div>
-          ) : (
-            <>
-            <TableFilterSummary
-              ctl={table}
-              total={events.length}
-              shown={table.rows.length}
-            />
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <SortFilterHead ctl={table} col="title" />
-                  <SortFilterHead ctl={table} col="type" />
-                  <SortFilterHead ctl={table} col="start_date" />
-                  <SortFilterHead ctl={table} col="end_date" />
-                  <SortFilterHead ctl={table} col="website" />
-                  <SortFilterHead ctl={table} col="description" />
-                  <TableHead className="w-12" />
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {table.rows.length === 0 && (
+          <SkeletonHandoff
+            loading={loading}
+            skeleton={<TableSkeleton columns={7} />}
+          >
+            {events.length === 0 ? (
+              <div className="text-center py-12 text-gray-400 dark:text-gray-500">
+                <CalendarDays className="h-10 w-10 mx-auto mb-3 opacity-50" />
+                <p className="text-sm">No events found.</p>
+              </div>
+            ) : (
+              <>
+              <TableFilterSummary
+                ctl={table}
+                total={events.length}
+                shown={table.rows.length}
+              />
+              <Table>
+                <TableHeader>
                   <TableRow>
-                    <TableCell colSpan={7} className="py-10 text-center text-gray-500 dark:text-gray-400">
-                      No events match the column filters.
-                    </TableCell>
+                    <SortFilterHead ctl={table} col="title" />
+                    <SortFilterHead ctl={table} col="type" />
+                    <SortFilterHead ctl={table} col="start_date" />
+                    <SortFilterHead ctl={table} col="end_date" />
+                    <SortFilterHead ctl={table} col="website" />
+                    <SortFilterHead ctl={table} col="description" />
+                    <TableHead className="w-12" />
                   </TableRow>
-                )}
-                {table.rows.map((evt) => (
-                  <TableRow key={evt.id}>
-                    <TableCell className="font-medium">
-                      {evt.title}
-                    </TableCell>
-                    <TableCell>
-                      <Badge
-                        className={
-                          EVENT_TYPE_COLORS[evt.event_type] ??
-                          EVENT_TYPE_COLORS.other
-                        }
-                      >
-                        {EVENT_TYPE_LABELS[evt.event_type] ?? evt.event_type}
-                      </Badge>
-                    </TableCell>
-                    <TableCell>{formatDate(evt.start_date)}</TableCell>
-                    <TableCell>
-                      {evt.end_date ? formatDate(evt.end_date) : "--"}
-                    </TableCell>
-                    <TableCell>
-                      {evt.class_id ? (
-                        <span className="text-xs text-gray-400">Class only</span>
-                      ) : evt.is_public ? (
-                        <Badge className="bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400">
-                          Public
-                        </Badge>
-                      ) : (
-                        <Badge className="bg-gray-100 text-gray-600 dark:bg-muted dark:text-gray-300">
-                          Internal
-                        </Badge>
-                      )}
-                    </TableCell>
-                    <TableCell className="max-w-[200px] truncate text-gray-500 dark:text-gray-400">
-                      {evt.description || "--"}
-                    </TableCell>
-                    <TableCell>
-                      <div className="flex items-center gap-1">
-                        <button
-                          onClick={() => openEdit(evt)}
-                          className="text-blue-500 hover:text-blue-700 p-1"
+                </TableHeader>
+                <TableBody>
+                  {table.rows.length === 0 && (
+                    <TableRow>
+                      <TableCell colSpan={7} className="py-10 text-center text-gray-500 dark:text-gray-400">
+                        No events match the column filters.
+                      </TableCell>
+                    </TableRow>
+                  )}
+                  {table.rows.map((evt) => (
+                    <TableRow key={evt.id}>
+                      <TableCell className="font-medium">
+                        {evt.title}
+                      </TableCell>
+                      <TableCell>
+                        <Badge
+                          className={
+                            EVENT_TYPE_COLORS[evt.event_type] ??
+                            EVENT_TYPE_COLORS.other
+                          }
                         >
-                          <Pencil className="h-4 w-4" />
-                        </button>
-                        <button
-                          onClick={() => handleDelete(evt.id)}
-                          className="text-red-500 hover:text-red-700 p-1"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-            </>
-          )}
+                          {EVENT_TYPE_LABELS[evt.event_type] ?? evt.event_type}
+                        </Badge>
+                      </TableCell>
+                      <TableCell>{formatDate(evt.start_date)}</TableCell>
+                      <TableCell>
+                        {evt.end_date ? formatDate(evt.end_date) : "--"}
+                      </TableCell>
+                      <TableCell>
+                        {evt.class_id ? (
+                          <span className="text-xs text-gray-400">Class only</span>
+                        ) : evt.is_public ? (
+                          <Badge className="bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400">
+                            Public
+                          </Badge>
+                        ) : (
+                          <Badge className="bg-gray-100 text-gray-600 dark:bg-muted dark:text-gray-300">
+                            Internal
+                          </Badge>
+                        )}
+                      </TableCell>
+                      <TableCell className="max-w-[200px] truncate text-gray-500 dark:text-gray-400">
+                        {evt.description || "--"}
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex items-center gap-1">
+                          <button
+                            onClick={() => openEdit(evt)}
+                            className="text-blue-500 hover:text-blue-700 p-1"
+                          >
+                            <Pencil className="h-4 w-4" />
+                          </button>
+                          <button
+                            onClick={() => handleDelete(evt.id)}
+                            className="text-red-500 hover:text-red-700 p-1"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+              </>
+            )}
+          </SkeletonHandoff>
         </CardContent>
       </Card>
 
@@ -519,20 +531,12 @@ export default function AdminCalendarPage() {
               </div>
               <div className="space-y-1">
                 <Label className="text-xs font-medium">Class (optional)</Label>
-                <NativeSelect
+                <ClassSelect
+                  classes={classes}
+                  allLabel="All classes"
                   value={newEvent.class_id}
-                  onChange={(e) =>
-                    setNewEvent({ ...newEvent, class_id: e.target.value })
-                  }
-                  className="w-full"
-                >
-                  <option value="">All Classes</option>
-                  {classes.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {formatClassName(c)}
-                    </option>
-                  ))}
-                </NativeSelect>
+                  onValueChange={(id) => setNewEvent({ ...newEvent, class_id: id })}
+                />
               </div>
             </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -560,19 +564,17 @@ export default function AdminCalendarPage() {
               </div>
             </div>
             <label className="flex items-start gap-2.5 rounded-lg border border-gray-200 dark:border-border p-3 cursor-pointer">
-              <input
-                type="checkbox"
-                className="mt-0.5 h-4 w-4 rounded border-gray-300 text-navy-900 dark:text-white focus:ring-navy-900"
+              <Switch
                 checked={newEvent.is_public}
-                onChange={(e) =>
-                  setNewEvent({ ...newEvent, is_public: e.target.checked })
+                onCheckedChange={(checked) =>
+                  setNewEvent({ ...newEvent, is_public: checked })
                 }
               />
               <span className="text-xs">
                 <span className="font-medium block">Show on public website</span>
                 <span className="text-gray-500">
                   School-wide events appear on the home page and Academic
-                  Calendar. Uncheck to keep this event internal.
+                  Calendar. Turn off to keep this event internal.
                 </span>
               </span>
             </label>
@@ -653,20 +655,12 @@ export default function AdminCalendarPage() {
               </div>
               <div className="space-y-1">
                 <Label className="text-xs font-medium">Class (optional)</Label>
-                <NativeSelect
+                <ClassSelect
+                  classes={classes}
+                  allLabel="All classes"
                   value={editData.class_id}
-                  onChange={(e) =>
-                    setEditData({ ...editData, class_id: e.target.value })
-                  }
-                  className="w-full"
-                >
-                  <option value="">All Classes</option>
-                  {classes.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {formatClassName(c)}
-                    </option>
-                  ))}
-                </NativeSelect>
+                  onValueChange={(id) => setEditData({ ...editData, class_id: id })}
+                />
               </div>
             </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -694,19 +688,17 @@ export default function AdminCalendarPage() {
               </div>
             </div>
             <label className="flex items-start gap-2.5 rounded-lg border border-gray-200 dark:border-border p-3 cursor-pointer">
-              <input
-                type="checkbox"
-                className="mt-0.5 h-4 w-4 rounded border-gray-300 text-navy-900 dark:text-white focus:ring-navy-900"
+              <Switch
                 checked={editData.is_public}
-                onChange={(e) =>
-                  setEditData({ ...editData, is_public: e.target.checked })
+                onCheckedChange={(checked) =>
+                  setEditData({ ...editData, is_public: checked })
                 }
               />
               <span className="text-xs">
                 <span className="font-medium block">Show on public website</span>
                 <span className="text-gray-500">
                   School-wide events appear on the home page and Academic
-                  Calendar. Uncheck to keep this event internal.
+                  Calendar. Turn off to keep this event internal.
                 </span>
               </span>
             </label>

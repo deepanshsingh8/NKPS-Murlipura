@@ -19,11 +19,21 @@ import {
   TableRow,
 } from "@nkps/shared/components/ui/table";
 import { Badge } from "@nkps/shared/components/ui/badge";
-import { Button } from "@nkps/shared/components/ui/button";
 import { toast } from "sonner";
+import { saveResponse } from "@nkps/shared/lib/table-export";
 import { Download, BarChart3, Users, AlertTriangle } from "lucide-react";
 import { NativeSelect } from "@nkps/shared/components/ui/native-select";
 import { gradeChip } from "@/lib/grades";
+import {
+  ClassTestsCard,
+  ExamRemark,
+  NonScholasticTable,
+  type NonScholasticGroup,
+} from "@/components/results/ResultExtras";
+import { PageHandoff } from "@/components/portal/PageHandoff";
+import { ResultsBodySkeleton, ResultsSkeleton } from "@/components/portal/skeletons";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
 
 interface ChildOption {
   student_id: string;
@@ -50,6 +60,8 @@ interface ExamGroup {
   total_max: number;
   percentage: number;
   overall_grade: string;
+  remark: string | null;
+  non_scholastic?: NonScholasticGroup[];
 }
 
 
@@ -224,22 +236,12 @@ export default function ParentResultsPage() {
       const res = await fetch(
         `/api/results/report-card/pdf?student_id=${selectedChild}&exam_type_id=${selectedExam}`
       );
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        toast.error(body.message ?? body.error ?? "Failed to download report card");
-        return;
-      }
-      const blob = await res.blob();
-      const blobUrl = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = blobUrl;
-      const disposition = res.headers.get("Content-Disposition") ?? "";
-      const match = disposition.match(/filename="(.+)"/);
-      a.download = match?.[1] ?? "report-card.pdf";
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(blobUrl);
+      const failure = await saveResponse(
+        res,
+        "report-card.pdf",
+        "Failed to download report card"
+      );
+      if (failure) toast.error(failure);
     } catch (err) {
       console.error("Report card download error:", err);
       toast.error("Failed to download report card");
@@ -248,15 +250,9 @@ export default function ParentResultsPage() {
     }
   }
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="h-8 w-8 animate-spin rounded-full border-4 border-navy-900 border-t-transparent" />
-      </div>
-    );
-  }
+  if (loading) return <PageHandoff loading skeleton={<ResultsSkeleton />} />;
 
-  return (
+  const content = (
     <div className="space-y-6">
       <div className="flex items-start justify-between flex-wrap gap-4">
         <div>
@@ -309,24 +305,19 @@ export default function ParentResultsPage() {
             </NativeSelect>
           )}
 
-          <Button
+          <ProgressButton
             variant="outline"
             className="border-navy-900 dark:border-white text-navy-900 dark:text-white hover:bg-navy-900/5 dark:hover:bg-white/5"
             onClick={handleDownload}
+            pending={downloading}
+            pendingLabel="Preparing…"
             disabled={
-              downloading ||
-              !selectedExam ||
-              exams.length === 0 ||
-              Boolean(dues?.hasOutstanding)
+              !selectedExam || exams.length === 0 || Boolean(dues?.hasOutstanding)
             }
           >
             <Download className="h-4 w-4 mr-2" />
-            {dues?.hasOutstanding
-              ? "Locked — dues pending"
-              : downloading
-                ? "Preparing…"
-                : "Download Report Card"}
-          </Button>
+            {dues?.hasOutstanding ? "Locked — dues pending" : "Download Report Card"}
+          </ProgressButton>
         </div>
       </div>
 
@@ -346,135 +337,145 @@ export default function ParentResultsPage() {
         </div>
       )}
 
-      {loadingResults ? (
-        <div className="flex items-center justify-center h-32">
-          <div className="h-6 w-6 animate-spin rounded-full border-2 border-navy-900 border-t-transparent" />
-        </div>
-      ) : exams.length === 0 ? (
-        <Card className="bg-white dark:bg-card rounded-2xl">
-          <CardContent className="flex items-center justify-center py-16">
-            <div className="text-center text-gray-400 dark:text-gray-500">
-              <BarChart3 className="h-10 w-10 mx-auto mb-3 opacity-50" />
-              <p className="text-sm">No results available yet</p>
-              <p className="text-xs text-gray-300 dark:text-gray-500 mt-1">
-                Results will appear here once published
-              </p>
-            </div>
-          </CardContent>
-        </Card>
-      ) : (
-        <Tabs value={selectedExam} onValueChange={setSelectedExam}>
-          <TabsList variant="line" className="mb-4">
+      <SkeletonHandoff loading={loadingResults} skeleton={<ResultsBodySkeleton />}>
+        {exams.length === 0 ? (
+          <Card className="bg-white dark:bg-card rounded-2xl">
+            <CardContent className="flex items-center justify-center py-16">
+              <div className="text-center text-gray-400 dark:text-gray-500">
+                <BarChart3 className="h-10 w-10 mx-auto mb-3 opacity-50" />
+                <p className="text-sm">No results available yet</p>
+                <p className="text-xs text-gray-300 dark:text-gray-500 mt-1">
+                  Results will appear here once published
+                </p>
+              </div>
+            </CardContent>
+          </Card>
+        ) : (
+          <Tabs value={selectedExam} onValueChange={setSelectedExam}>
+            <TabsList variant="line" className="mb-4">
+              {exams.map((exam) => (
+                <TabsTrigger key={exam.exam_type_id} value={exam.exam_type_id}>
+                  {exam.exam_type_name}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+
             {exams.map((exam) => (
-              <TabsTrigger key={exam.exam_type_id} value={exam.exam_type_id}>
-                {exam.exam_type_name}
-              </TabsTrigger>
-            ))}
-          </TabsList>
-
-          {exams.map((exam) => (
-            <TabsContent key={exam.exam_type_id} value={exam.exam_type_id}>
-              <Card className="bg-white dark:bg-card rounded-2xl">
-                <CardHeader>
-                  <CardTitle className="text-navy-900 dark:text-white flex items-center justify-between">
-                    <span>{exam.exam_type_name}</span>
-                    <div className="flex items-center gap-3">
-                      <Badge
-                        className={`text-sm px-3 py-1 ${gradeChip(exam.overall_grade)}`}
-                      >
-                        {exam.overall_grade}
-                      </Badge>
-                      <span className="text-sm font-normal text-gray-500 dark:text-gray-400">
-                        {exam.percentage}%
-                      </span>
-                    </div>
-                  </CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <div className="overflow-x-auto">
-                    <Table>
-                      <TableHeader>
-                        <TableRow>
-                          <TableHead>Subject</TableHead>
-                          <TableHead className="text-center">
-                            Marks Obtained
-                          </TableHead>
-                          <TableHead className="text-center">
-                            Max Marks
-                          </TableHead>
-                          <TableHead className="text-center">
-                            Percentage
-                          </TableHead>
-                          <TableHead className="text-center">Grade</TableHead>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {exam.subjects.map((sub) => {
-                          const pct =
-                            sub.max_marks > 0
-                              ? Math.round(
-                                  (sub.marks_obtained / sub.max_marks) * 100
-                                )
-                              : 0;
-                          return (
-                            <TableRow key={sub.subject_id}>
-                              <TableCell className="font-medium">
-                                {sub.subject_name}
-                                {sub.subject_code && (
-                                  <span className="text-gray-400 dark:text-gray-500 text-xs ml-1">
-                                    ({sub.subject_code})
-                                  </span>
-                                )}
-                              </TableCell>
-                              <TableCell className="text-center">
-                                {sub.marks_obtained}
-                              </TableCell>
-                              <TableCell className="text-center">
-                                {sub.max_marks}
-                              </TableCell>
-                              <TableCell className="text-center">
-                                {pct}%
-                              </TableCell>
-                              <TableCell className="text-center">
-                                <Badge
-                                  className={`text-xs ${gradeChip(sub.grade ?? "")}`}
-                                >
-                                  {sub.grade ?? "--"}
-                                </Badge>
-                              </TableCell>
-                            </TableRow>
-                          );
-                        })}
-
-                        {/* Summary Row */}
-                        <TableRow className="bg-gray-50 dark:bg-muted font-semibold">
-                          <TableCell>Total</TableCell>
-                          <TableCell className="text-center">
-                            {exam.total_obtained}
-                          </TableCell>
-                          <TableCell className="text-center">
-                            {exam.total_max}
-                          </TableCell>
-                          <TableCell className="text-center">
+              <TabsContent key={exam.exam_type_id} value={exam.exam_type_id}>
+                <Card className="bg-white dark:bg-card rounded-2xl">
+                  <CardHeader>
+                    <CardTitle className="text-navy-900 dark:text-white flex items-center justify-between">
+                      <span>{exam.exam_type_name}</span>
+                      {exam.subjects.length > 0 && (
+                        <div className="flex items-center gap-3">
+                          <Badge
+                            className={`text-sm px-3 py-1 ${gradeChip(exam.overall_grade)}`}
+                          >
+                            {exam.overall_grade}
+                          </Badge>
+                          <span className="text-sm font-normal text-gray-500 dark:text-gray-400">
                             {exam.percentage}%
-                          </TableCell>
-                          <TableCell className="text-center">
-                            <Badge
-                              className={`text-xs ${gradeChip(exam.overall_grade)}`}
-                            >
-                              {exam.overall_grade}
-                            </Badge>
-                          </TableCell>
-                        </TableRow>
-                      </TableBody>
-                    </Table>
-                  </div>
-                </CardContent>
-              </Card>
-            </TabsContent>
-          ))}
-        </Tabs>
-      )}
+                          </span>
+                        </div>
+                      )}
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    {/* An exam can carry only non-scholastic grades; no marks table then. */}
+                    {exam.subjects.length > 0 && (
+                    <div className="overflow-x-auto">
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>Subject</TableHead>
+                            <TableHead className="text-center">
+                              Marks Obtained
+                            </TableHead>
+                            <TableHead className="text-center">
+                              Max Marks
+                            </TableHead>
+                            <TableHead className="text-center">
+                              Percentage
+                            </TableHead>
+                            <TableHead className="text-center">Grade</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {exam.subjects.map((sub) => {
+                            const pct =
+                              sub.max_marks > 0
+                                ? Math.round(
+                                    (sub.marks_obtained / sub.max_marks) * 100
+                                  )
+                                : 0;
+                            return (
+                              <TableRow key={sub.subject_id}>
+                                <TableCell className="font-medium">
+                                  {sub.subject_name}
+                                  {sub.subject_code && (
+                                    <span className="text-gray-400 dark:text-gray-500 text-xs ml-1">
+                                      ({sub.subject_code})
+                                    </span>
+                                  )}
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  {sub.marks_obtained}
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  {sub.max_marks}
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  {pct}%
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  <Badge
+                                    className={`text-xs ${gradeChip(sub.grade ?? "")}`}
+                                  >
+                                    {sub.grade ?? "--"}
+                                  </Badge>
+                                </TableCell>
+                              </TableRow>
+                            );
+                          })}
+
+                          {/* Summary Row */}
+                          <TableRow className="bg-gray-50 dark:bg-muted font-semibold">
+                            <TableCell>Total</TableCell>
+                            <TableCell className="text-center">
+                              {exam.total_obtained}
+                            </TableCell>
+                            <TableCell className="text-center">
+                              {exam.total_max}
+                            </TableCell>
+                            <TableCell className="text-center">
+                              {exam.percentage}%
+                            </TableCell>
+                            <TableCell className="text-center">
+                              <Badge
+                                className={`text-xs ${gradeChip(exam.overall_grade)}`}
+                              >
+                                {exam.overall_grade}
+                              </Badge>
+                            </TableCell>
+                          </TableRow>
+                        </TableBody>
+                      </Table>
+                    </div>
+                    )}
+
+                    <NonScholasticTable groups={exam.non_scholastic} />
+                    <ExamRemark remark={exam.remark} />
+                  </CardContent>
+                </Card>
+              </TabsContent>
+            ))}
+          </Tabs>
+        )}
+      </SkeletonHandoff>
+
+      {selectedChild && <ClassTestsCard studentId={selectedChild} />}
     </div>
   );
+
+  return <PageHandoff skeleton={<ResultsSkeleton />}>{content}</PageHandoff>;
 }

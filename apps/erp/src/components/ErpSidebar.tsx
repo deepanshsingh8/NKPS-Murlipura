@@ -2,6 +2,7 @@
 
 import {
   LayoutDashboard,
+  History,
   Users,
   UserCheck,
   GraduationCap,
@@ -10,17 +11,9 @@ import {
   Calendar,
   CheckSquare,
   CalendarDays,
-  ClipboardList,
   Clock,
-  FileText,
-  MessageSquare,
   UserCog,
-  Sparkles,
-  CalendarClock,
-  IdCard,
-  ClipboardCheck,
   Settings2,
-  Lock,
   RefreshCw,
   BarChart3,
   Bus,
@@ -29,10 +22,7 @@ import {
   MapPin,
   ReceiptText,
   Home,
-  FileSpreadsheet,
-  UserPlus,
   LayoutGrid,
-  TriangleAlert,
   NotebookPen,
 } from "lucide-react";
 import {
@@ -42,6 +32,7 @@ import {
 import { AppSwitcher } from "@nkps/shared/components/AppSwitcher";
 import { useSidebar } from "@nkps/shared/components/providers/SidebarProvider";
 import { AgentMark } from "@nkps/shared/components/icons/AgentMark";
+import { EXAM_SECTIONS } from "@/lib/exam-nav";
 
 // The ERP has around sixty destinations. It used to declare all of them under a
 // single section whose label was, literally, "ERP" — which is not a category,
@@ -100,87 +91,20 @@ const erpSections: SidebarSection[] = [
   },
   {
     label: "Examinations",
-    // Sixteen destinations under one heading was the hardest section in the ERP
-    // to find anything in. Grouped by the order the office actually works
-    // through a year — set the rules up, run the exam, enter marks, publish and
-    // print, meet parents — rather than alphabetically or by screen type.
-    //
-    // Every group sets hideOverview, so the section keeps exactly ONE route to
-    // /exams: the Overview link below. Without it SidebarShell renders an
-    // Overview child per group and five links point at one page.
+    // Six rows for eighteen screens. Each row is one job, in the order the
+    // office works through an exam; the screens inside it are tabs across the
+    // top of the page, so moving between them keeps the class and exam you
+    // picked. The list itself lives in lib/exam-nav.ts, shared with that tab
+    // strip and with the hub.
     items: [
-      { kind: "link", icon: LayoutGrid, label: "Overview", href: "/exams" },
-      {
-        // Configured once a year and then left alone.
-        kind: "group",
-        icon: Settings2,
-        label: "Setup",
-        landingHref: "/exams",
-        hideOverview: true,
-        children: [
-          { kind: "link", icon: ClipboardList, label: "Exam Types", href: "/exams/types" },
-          { kind: "link", icon: GraduationCap, label: "Grade Master", href: "/exams/grade-master" },
-          { kind: "link", icon: ClipboardCheck, label: "Result Master", href: "/exams/result-master" },
-          { kind: "link", icon: Sparkles, label: "Non-Scholastic Masters", href: "/exams/non-scholastic-masters" },
-          { kind: "link", icon: FileText, label: "Header / Footer", href: "/exams/header-footer" },
-        ],
-      },
-      {
-        // Before and during the exam itself. Blank Marks List belongs here
-        // rather than with the sheets: it is the roster an invigilator carries
-        // in, printed before any marks exist.
-        kind: "group",
-        icon: CalendarClock,
-        label: "Conduct",
-        landingHref: "/exams",
-        hideOverview: true,
-        children: [
-          { kind: "link", icon: CalendarClock, label: "Exam Timetable", href: "/exams/timetable" },
-          { kind: "link", icon: IdCard, label: "Admit Cards", href: "/exams/admit-cards" },
-          { kind: "link", icon: FileText, label: "Blank Marks List", href: "/exams/blank-marks-list" },
-        ],
-      },
-      {
-        // Where marks actually go in.
-        kind: "group",
-        icon: ClipboardCheck,
-        label: "Marks Entry",
-        landingHref: "/exams",
-        hideOverview: true,
-        children: [
-          { kind: "link", icon: BarChart3, label: "Results", href: "/exams/results" },
-          { kind: "link", icon: ClipboardCheck, label: "Class Tests", href: "/exams/class-tests" },
-          // "Grades", not "Classes" as it read under Academics: it grades
-          // against the areas Non-Scholastic Masters defines in Setup, and the
-          // old name sounded like a class-management screen.
-          { kind: "link", icon: Sparkles, label: "Non-Scholastic Grades", href: "/exams/non-scholastic-assessments" },
-          { kind: "link", icon: RefreshCw, label: "Supplementary Exams", href: "/exams/supplementary" },
-        ],
-      },
-      {
-        // What comes out at the end.
-        kind: "group",
-        icon: FileText,
-        label: "Results & Sheets",
-        landingHref: "/exams",
-        hideOverview: true,
-        children: [
-          { kind: "link", icon: Lock, label: "Publish & Finalize", href: "/exams/publish" },
-          { kind: "link", icon: FileText, label: "White Sheet", href: "/exams/white-sheet" },
-          { kind: "link", icon: FileText, label: "Green Sheet", href: "/exams/green-sheet" },
-        ],
-      },
-      {
-        kind: "group",
-        icon: MessageSquare,
-        label: "Parent Meetings",
-        landingHref: "/exams",
-        hideOverview: true,
-        children: [
-          { kind: "link", icon: MessageSquare, label: "PTM Notes", href: "/exams/ptm-notes" },
-          { kind: "link", icon: FileText, label: "PTM Format", href: "/exams/ptm-format" },
-        ],
-      },
+      { kind: "link", icon: LayoutGrid, label: "Overview", href: "/exams", sectionHub: true },
+      ...EXAM_SECTIONS.map((section) => ({
+        kind: "link" as const,
+        icon: section.icon,
+        label: section.label,
+        href: section.tabs[0].href,
+        tabs: section.tabs,
+      })),
     ],
   },
   {
@@ -222,14 +146,30 @@ const erpSections: SidebarSection[] = [
         // links, one destination. Masters, Sheets & Prints and Fees were each
         // patched for this individually; Timetable was missed.
         hideOverview: true,
+        // Four entries, not seven. Templates, Auto Generate, Import and Clash
+        // Check are each used a few times a year while the timetable is being
+        // built, yet they sat at the same level as the three screens opened
+        // every day, and outnumbered them. They now share one hub that lays
+        // them out in the order you use them. They kept their URLs, so
+        // `activeFor` keeps this entry lit while you are inside one, and
+        // `keywords` lets the menu search still find them by name.
         children: [
           { kind: "link", icon: Clock, label: "Class Timetable", href: "/timetable" },
           { kind: "link", icon: UserCog, label: "Teacher Timetable", href: "/timetable/teachers" },
           { kind: "link", icon: RefreshCw, label: "Substitutions", href: "/timetable/substitutions" },
-      { kind: "link", icon: TriangleAlert, label: "Clash Check", href: "/timetable/clashes" },
-          { kind: "link", icon: Sparkles, label: "Auto Generate", href: "/timetable/generate" },
-          { kind: "link", icon: FileSpreadsheet, label: "Import from Excel", href: "/timetable/import" },
-          { kind: "link", icon: FileText, label: "Period Templates", href: "/timetable/templates" },
+          {
+            kind: "link",
+            icon: Settings2,
+            label: "Setup & Checks",
+            href: "/timetable/setup",
+            activeFor: [
+              "/timetable/templates",
+              "/timetable/generate",
+              "/timetable/import",
+              "/timetable/clashes",
+            ],
+            keywords: ["period templates", "auto generate", "import excel", "clash check"],
+          },
         ],
       },
     ],
@@ -255,6 +195,7 @@ const erpSections: SidebarSection[] = [
     label: "Administration",
     items: [
       { kind: "link", icon: Users, label: "Users & Access", href: "/administration/users" },
+      { kind: "link", icon: History, label: "Audit Log", href: "/administration/audit-log" },
     ],
   },
 ];

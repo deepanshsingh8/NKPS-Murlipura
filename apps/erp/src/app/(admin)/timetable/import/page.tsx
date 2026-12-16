@@ -13,7 +13,8 @@
 import { useState } from "react";
 import Link from "next/link";
 import { Button } from "@nkps/shared/components/ui/button";
-import { ArrowLeft, Download, Upload, CheckCircle2, AlertTriangle, XCircle, Loader2 } from "lucide-react";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
+import { ArrowLeft, Download, Upload, CheckCircle2, AlertTriangle, XCircle } from "lucide-react";
 import { adminFetch } from "@nkps/shared/lib/admin-api";
 import { toast } from "sonner";
 
@@ -169,8 +170,8 @@ export default function TimetableImportPage() {
   return (
     <div className="space-y-6 p-6">
       <header>
-        <Link href="/timetable" className="inline-flex items-center text-xs text-gray-500 hover:text-navy-900 mb-1">
-          <ArrowLeft className="h-3.5 w-3.5 mr-1" /> Back to Timetable
+        <Link href="/timetable/setup" className="inline-flex items-center text-xs text-gray-500 hover:text-navy-900 mb-1">
+          <ArrowLeft className="h-3.5 w-3.5 mr-1" /> Setup &amp; Checks
         </Link>
         <h1 className="text-2xl font-bold text-navy-900 dark:text-white">Import Timetable from Excel</h1>
         <p className="text-sm text-gray-500 mt-1">
@@ -195,11 +196,10 @@ export default function TimetableImportPage() {
             onChange={(e) => setFile(e.target.files?.[0] ?? null)}
             className="text-sm"
           />
-          <Button onClick={handleParse} disabled={!file || parsing} className="bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900">
-            {parsing && <Loader2 className="h-4 w-4 mr-1 animate-spin" />}
+          <ProgressButton onClick={handleParse} disabled={!file} pending={parsing} pendingLabel="Reading file…" className="bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900">
             <Upload className="h-4 w-4 mr-1.5" />
             Parse & Preview
-          </Button>
+          </ProgressButton>
         </div>
       </div>
 
@@ -224,14 +224,15 @@ export default function TimetableImportPage() {
               <input type="checkbox" checked={replaceExisting} onChange={(e) => setReplaceExisting(e.target.checked)} className="rounded" />
               Overwrite existing periods at the same (class, day, period)
             </label>
-            <Button
+            <ProgressButton
               onClick={handleCommit}
-              disabled={committing || !preview || totals.error > 0}
+              disabled={!preview || totals.error > 0}
+              pending={committing}
+              pendingLabel="Importing…"
               className="bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900"
             >
-              {committing && <Loader2 className="h-4 w-4 mr-1 animate-spin" />}
               Commit {totals.ok + totals.warning} row(s)
-            </Button>
+            </ProgressButton>
           </div>
         </div>
       )}

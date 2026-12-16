@@ -24,6 +24,7 @@ import { createClient } from "@nkps/shared/lib/supabase/client";
 import { cn } from "@nkps/shared/lib/utils";
 import { formatWeekdayDate, hourInTimeZone } from "@nkps/shared/lib/date";
 import { Badge } from "@nkps/shared/components/ui/badge";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import { DashboardAnalytics } from "@nkps/shared/components/DashboardAnalytics";
 import {
   CmsContentInsights,
@@ -402,85 +403,89 @@ export function DashboardView({ scope }: { scope: Scope }) {
             </Link>
           </div>
 
-          {loading ? (
-            <div className="space-y-3">
-              {[1, 2, 3].map((i) => (
-                <div
-                  key={i}
-                  className="bg-white dark:bg-card rounded-xl border border-gray-200/80 dark:border-border p-4 animate-pulse"
-                >
-                  <div className="flex items-center gap-4">
-                    <div className="h-12 w-12 bg-gray-100 dark:bg-muted rounded-xl" />
-                    <div className="flex-1 space-y-2">
-                      <div className="h-4 w-40 bg-gray-100 dark:bg-muted rounded" />
-                      <div className="h-3 w-24 bg-gray-50 dark:bg-muted rounded" />
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : upcomingEvents.length === 0 ? (
-            <div className="erp-empty-state bg-white dark:bg-card rounded-2xl border border-gray-200/80 dark:border-border">
-              <Calendar className="h-10 w-10 text-gray-300 mb-3" />
-              <p className="text-sm text-gray-400">No upcoming events scheduled</p>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {upcomingEvents.map((evt, i) => {
-                const { day, month } = formatEventDate(evt.start_date);
-                const countdown = getEventCountdown(evt.start_date);
-                return (
-                  <Link
-                    key={evt.id}
-                    href={eventsHref}
-                    className="block bg-white dark:bg-card rounded-xl border border-gray-200/80 dark:border-border p-4 transition-all duration-200 hover:shadow-md hover:-translate-y-0.5 hover:border-blue-300/60 dark:hover:border-border group dash-fade-up"
-                    style={{ animationDelay: `${280 + i * 50}ms` }}
+          <SkeletonHandoff
+            loading={loading}
+            skeleton={
+              <div className="space-y-3">
+                {[1, 2, 3].map((i) => (
+                  <div
+                    key={i}
+                    className="bg-white dark:bg-card rounded-xl border border-gray-200/80 dark:border-border p-4 animate-pulse"
                   >
                     <div className="flex items-center gap-4">
-                      <div className="h-12 w-12 rounded-xl bg-navy-900/5 dark:bg-white/5 flex flex-col items-center justify-center shrink-0 transition-colors group-hover:bg-blue-50 dark:group-hover:bg-blue-900/20">
-                        <span className="text-lg font-bold leading-none text-navy-900 dark:text-white">
-                          {day}
-                        </span>
-                        <span className="text-[10px] font-medium uppercase text-gray-500 dark:text-gray-400 mt-0.5">
-                          {month}
-                        </span>
+                      <div className="h-12 w-12 bg-gray-100 dark:bg-muted rounded-xl" />
+                      <div className="flex-1 space-y-2">
+                        <div className="h-4 w-40 bg-gray-100 dark:bg-muted rounded" />
+                        <div className="h-3 w-24 bg-gray-50 dark:bg-muted rounded" />
                       </div>
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2 mb-0.5 flex-wrap">
-                          <p className="font-semibold text-navy-900 dark:text-white text-sm truncate">
-                            {evt.title}
-                          </p>
-                          <Badge
-                            className={cn(
-                              "text-[10px] px-1.5 py-0 shrink-0",
-                              EVENT_TYPE_COLORS[evt.event_type] ??
-                                EVENT_TYPE_COLORS.other
-                            )}
-                          >
-                            {EVENT_TYPE_LABELS[evt.event_type] ?? evt.event_type}
-                          </Badge>
-                          <span
-                            className={cn(
-                              "text-[10px] font-semibold px-1.5 py-0.5 rounded shrink-0",
-                              COUNTDOWN_TONES[countdown.tone]
-                            )}
-                          >
-                            {countdown.label}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            }
+          >
+            {upcomingEvents.length === 0 ? (
+              <div className="erp-empty-state bg-white dark:bg-card rounded-2xl border border-gray-200/80 dark:border-border">
+                <Calendar className="h-10 w-10 text-gray-300 mb-3" />
+                <p className="text-sm text-gray-400">No upcoming events scheduled</p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {upcomingEvents.map((evt) => {
+                  const { day, month } = formatEventDate(evt.start_date);
+                  const countdown = getEventCountdown(evt.start_date);
+                  return (
+                    <Link
+                      key={evt.id}
+                      href={eventsHref}
+                      className="block bg-white dark:bg-card rounded-xl border border-gray-200/80 dark:border-border p-4 transition-all duration-200 hover:shadow-md hover:-translate-y-0.5 hover:border-blue-300/60 dark:hover:border-border group"
+                    >
+                      <div className="flex items-center gap-4">
+                        <div className="h-12 w-12 rounded-xl bg-navy-900/5 dark:bg-white/5 flex flex-col items-center justify-center shrink-0 transition-colors group-hover:bg-blue-50 dark:group-hover:bg-blue-900/20">
+                          <span className="text-lg font-bold leading-none text-navy-900 dark:text-white">
+                            {day}
+                          </span>
+                          <span className="text-[10px] font-medium uppercase text-gray-500 dark:text-gray-400 mt-0.5">
+                            {month}
                           </span>
                         </div>
-                        {evt.description && (
-                          <p className="text-xs text-gray-400 truncate">
-                            {evt.description}
-                          </p>
-                        )}
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-2 mb-0.5 flex-wrap">
+                            <p className="font-semibold text-navy-900 dark:text-white text-sm truncate">
+                              {evt.title}
+                            </p>
+                            <Badge
+                              className={cn(
+                                "text-[10px] px-1.5 py-0 shrink-0",
+                                EVENT_TYPE_COLORS[evt.event_type] ??
+                                  EVENT_TYPE_COLORS.other
+                              )}
+                            >
+                              {EVENT_TYPE_LABELS[evt.event_type] ?? evt.event_type}
+                            </Badge>
+                            <span
+                              className={cn(
+                                "text-[10px] font-semibold px-1.5 py-0.5 rounded shrink-0",
+                                COUNTDOWN_TONES[countdown.tone]
+                              )}
+                            >
+                              {countdown.label}
+                            </span>
+                          </div>
+                          {evt.description && (
+                            <p className="text-xs text-gray-400 truncate">
+                              {evt.description}
+                            </p>
+                          )}
+                        </div>
+                        <ArrowRight className="h-4 w-4 text-gray-300 shrink-0 transition-all duration-200 group-hover:text-blue-500 group-hover:translate-x-0.5" />
                       </div>
-                      <ArrowRight className="h-4 w-4 text-gray-300 shrink-0 transition-all duration-200 group-hover:text-blue-500 group-hover:translate-x-0.5" />
-                    </div>
-                  </Link>
-                );
-              })}
-            </div>
-          )}
+                    </Link>
+                  );
+                })}
+              </div>
+            )}
+          </SkeletonHandoff>
         </div>
       )}
     </div>

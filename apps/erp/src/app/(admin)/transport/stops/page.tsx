@@ -3,6 +3,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { Button } from "@nkps/shared/components/ui/button";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { TableSkeleton } from "@/components/admin/TableSkeleton";
 import { Input } from "@nkps/shared/components/ui/input";
 import { Label } from "@nkps/shared/components/ui/label";
 import {
@@ -42,10 +45,10 @@ import {
   Loader2,
   MapPin,
   IndianRupee,
-  Search,
-} from "lucide-react";
+  } from "lucide-react";
 import { adminApi } from "@nkps/shared/lib/admin-api";
 import type { BusStop, BusStopFee, AcademicYear } from "@nkps/shared/types";
+import { SearchInput } from "@nkps/shared/components/ui/search-input";
 
 interface BusStopWithFee extends BusStop {
   fee?: BusStopFee;
@@ -197,9 +200,11 @@ export default function TransportStopsPage() {
 
   const handleDeleteStop = async (stop: BusStopWithFee) => {
     if (
-      !confirm(
-        `Delete stop "${stop.name}"? This also removes its fee for all years.`
-      )
+      !(await confirmAction({
+        title: `Delete stop "${stop.name}"?`,
+        description: "This also removes its fee for all years.",
+        confirmLabel: "Delete stop",
+      }))
     )
       return;
 
@@ -314,22 +319,17 @@ export default function TransportStopsPage() {
         </Button>
       </div>
 
-      <div className="relative mb-4 max-w-sm">
-        <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" />
-        <Input
-          placeholder="Search by name..."
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          className="pl-9"
-        />
-      </div>
+      <SearchInput
+        className="mb-4"
+        placeholder="Search stops…"
+        hint="Search by stop name…"
+        value={search}
+        onValueChange={setSearch}
+      />
 
       <div className="erp-table-container p-4 sm:p-6">
-        {loading ? (
-          <div className="flex justify-center py-12">
-            <Loader2 className="h-6 w-6 animate-spin text-gray-400 dark:text-gray-500" />
-          </div>
-        ) : filteredStops.length === 0 ? (
+        <SkeletonHandoff loading={loading} skeleton={<TableSkeleton toolbar columns={4} />}>
+        {() => filteredStops.length === 0 ? (
           <p className="text-center py-12 text-gray-500 dark:text-gray-400">
             {stops.length === 0
               ? "No bus stops found. Add one to get started."
@@ -423,6 +423,7 @@ export default function TransportStopsPage() {
           </Table>
           </>
         )}
+        </SkeletonHandoff>
       </div>
 
       {/* Add / Edit Stop Dialog */}

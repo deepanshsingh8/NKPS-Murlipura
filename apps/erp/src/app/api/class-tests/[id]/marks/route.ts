@@ -1,12 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@nkps/shared/lib/supabase/server";
-import { createAdminClient } from "@nkps/shared/lib/supabase/admin";
 import { classTestMarksBulkSchema } from "@nkps/shared/lib/validations";
 import { computeGrade, resolveGradeScaleForClass } from "@/lib/grading";
-import {
-  getTeacherIdForUser,
-  teacherTeachesClassSubject,
-} from "@/lib/teacher-scope";
+import { teacherTeachesClassSubject } from "@/lib/teacher-scope";
+import { authorizeMarksCaller, checkStudentsInClass } from "@/lib/marks-entry";
+import { editorReader } from "@/lib/editor-reader";
 
 interface RouteParams {
   params: Promise<{ id: string }>;
@@ -23,7 +21,8 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const { data, error } = await supabase
+  const reader = await editorReader(supabase, user.id, "class_tests");
+  const { data, error } = await reader
     .from("class_test_results")
     .select(
       "id, class_test_id, student_id, marks_obtained, max_marks, grade, remarks, updated_at"
@@ -41,33 +40,11 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
 // Null marks_obtained clears the row for that student.
 export async function POST(request: NextRequest, { params }: RouteParams) {
   const { id } = await params;
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const caller = await authorizeMarksCaller("class_tests");
+  if (!caller.ok) {
+    return NextResponse.json({ error: caller.error }, { status: caller.status });
   }
-
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("role")
-    .eq("id", user.id)
-    .single();
-  if (!profile) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-  if (profile.role !== "admin" && profile.role !== "teacher") {
-    const { data: perm } = await supabase
-      .from("editor_permissions")
-      .select("feature_key")
-      .eq("editor_id", user.id)
-      .eq("feature_key", "class_tests")
-      .maybeSingle();
-    if (!perm) {
-      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-    }
-  }
+  const { admin } = caller;
 
   const body = await request.json();
   const parsed = classTestMarksBulkSchema.safeParse(body);
@@ -79,7 +56,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
   }
 
   // Fetch the class_test row for max_marks + class_id + subject_id.
-  const { data: ct } = await supabase
+  const { data: ct } = await admin
     .from("class_tests")
     .select("id, class_id, subject_id, max_marks")
     .eq("id", id)
@@ -94,17 +71,26 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
   // Teacher ownership: the role gate above lets any teacher through, but
   // the URL [id] is user-controlled — without this check a teacher could
   // mutate marks for any class_test in the school.
-  if (profile.role === "teacher") {
-    const teacherId = await getTeacherIdForUser(supabase, user.id);
-    if (
-      !teacherId ||
-      !(await teacherTeachesClassSubject(supabase, teacherId, classId, subjectId))
-    ) {
-      return NextResponse.json(
-        { error: "You don't teach this class/subject" },
-        { status: 403 }
-      );
-    }
+  if (
+    caller.teacherId &&
+    !(await teacherTeachesClassSubject(admin, caller.teacherId, classId, subjectId))
+  ) {
+    return NextResponse.json(
+      { error: "You don't teach this class/subject" },
+      { status: 403 }
+    );
+  }
+
+  const notInClass = await checkStudentsInClass(
+    admin,
+    classId,
+    parsed.data.entries.map((e) => e.student_id)
+  );
+  if (notInClass) {
+    return NextResponse.json(
+      { error: notInClass.error },
+      { status: notInClass.status }
+    );
   }
 
   const invalid = parsed.data.entries.filter(
@@ -124,7 +110,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
   }
 
   // Resolve grade scale once for the class.
-  const scale = await resolveGradeScaleForClass(supabase, classId);
+  const scale = await resolveGradeScaleForClass(admin, classId);
   const bands = scale?.bands ?? [];
 
   const toUpsert: Array<{
@@ -149,16 +135,9 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       max_marks: maxMarks,
       grade: computeGrade((e.marks_obtained / maxMarks) * 100, bands),
       remarks: e.remarks ?? null,
-      entered_by: user.id,
+      entered_by: caller.userId,
     });
   }
-
-  // Editors (role 'staff') hold the `class_tests` permission but
-  // class_test_results has no RLS policy for their role, so the RLS-bound
-  // cookie client silently drops their writes. Execute the write/clear on the
-  // service-role client. All auth/permission/teacher-ownership checks above
-  // remain on the cookie client and are unchanged.
-  const admin = createAdminClient();
 
   let saved = 0;
   if (toUpsert.length > 0) {

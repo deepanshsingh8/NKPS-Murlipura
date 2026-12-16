@@ -7,6 +7,7 @@ import Image from "next/image";
 import { usePathname } from "next/navigation";
 import {
   AnimatePresence,
+  MotionConfig,
   motion,
   useMotionValue,
   useTransform,
@@ -21,9 +22,9 @@ import { useSession } from "@nkps/shared/components/providers/SessionProvider";
 import { ThemeToggle } from "@nkps/shared/components/ThemeToggle";
 import { useAppLock } from "@nkps/shared/components/security/AppLockProvider";
 import {
+  activeLinkHref,
   flattenSections,
   groupContainsActive,
-  isLinkActive,
   searchDestinations,
   sectionContainsActive,
   type SidebarGroup,
@@ -126,6 +127,11 @@ export function MobileNavDrawer({
   }, [mobileOpen, x]);
 
   const destinations = useMemo(() => flattenSections(sections), [sections]);
+  // Same rule as the desktop pane: the longest matching href is the one lit.
+  const activeHref = useMemo(
+    () => activeLinkHref(sections, pathname),
+    [sections, pathname]
+  );
   const results = useMemo(
     () => searchDestinations(destinations, query),
     [destinations, query]
@@ -237,7 +243,7 @@ export function MobileNavDrawer({
     item: Extract<SidebarItem, { kind: "link" }>,
     depth: number
   ) => {
-    const active = isLinkActive(item.href, pathname);
+    const active = item.href === activeHref;
     return (
       <Link
         key={item.href}
@@ -333,212 +339,214 @@ export function MobileNavDrawer({
   // anything a page has pinned of its own (the guide launcher is z-40), and
   // inside the shell it would be competing with their stacking contexts.
   return createPortal(
-    <AnimatePresence>
-      {mobileOpen && (
-        <div className="lg:hidden" data-app-chrome>
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.2 }}
-            onClick={closeMobile}
-            aria-hidden
-            className="fixed inset-0 z-40 bg-black/60"
-            style={{ opacity: backdropOpacity }}
-          />
+    <MotionConfig reducedMotion="user">
+      <AnimatePresence>
+        {mobileOpen && (
+          <div className="lg:hidden" data-app-chrome>
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.2 }}
+              onClick={closeMobile}
+              aria-hidden
+              className="fixed inset-0 z-40 bg-black/60"
+              style={{ opacity: backdropOpacity }}
+            />
 
-          <motion.div
-            ref={panelRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Navigation"
-            tabIndex={-1}
-            initial={{ x: "-100%" }}
-            animate={{ x: 0 }}
-            exit={{ x: "-100%" }}
-            transition={{ type: "spring", stiffness: 420, damping: 40 }}
-            drag="x"
-            dragConstraints={{ left: -PANEL_MAX_PX, right: 0 }}
-            dragElastic={{ left: 0.1, right: 0 }}
-            dragMomentum={false}
-            onDragEnd={handleDragEnd}
-            style={{ x }}
-            className="fixed inset-y-0 left-0 z-50 flex h-dvh w-[86vw] max-w-[22rem] flex-col bg-navy-900 shadow-2xl outline-none"
-          >
-            {/* Header */}
-            <div className="app-safe-t shrink-0 border-b border-white/10">
-              <div className="flex items-center gap-3 px-4 py-3">
-                <Link
-                  href={homeHref}
-                  className="flex min-w-0 flex-1 items-center gap-3 rounded-lg transition-opacity hover:opacity-80"
-                >
-                  <Image
-                    src="/images/logo.png"
-                    alt=""
-                    width={36}
-                    height={36}
-                    className="shrink-0 rounded-full"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate font-heading text-lg font-bold text-white">
-                      {headerTitle}
-                    </p>
-                    <p className="text-xs text-gold-500">{headerSubtitle}</p>
+            <motion.div
+              ref={panelRef}
+              role="dialog"
+              aria-modal="true"
+              aria-label="Navigation"
+              tabIndex={-1}
+              initial={{ x: "-100%" }}
+              animate={{ x: 0 }}
+              exit={{ x: "-100%" }}
+              transition={{ type: "spring", stiffness: 420, damping: 40 }}
+              drag="x"
+              dragConstraints={{ left: -PANEL_MAX_PX, right: 0 }}
+              dragElastic={{ left: 0.1, right: 0 }}
+              dragMomentum={false}
+              onDragEnd={handleDragEnd}
+              style={{ x }}
+              className="fixed inset-y-0 left-0 z-50 flex h-dvh w-[86vw] max-w-[22rem] flex-col bg-navy-900 shadow-2xl outline-none"
+            >
+              {/* Header */}
+              <div className="app-safe-t shrink-0 border-b border-white/10">
+                <div className="flex items-center gap-3 px-4 py-3">
+                  <Link
+                    href={homeHref}
+                    className="flex min-w-0 flex-1 items-center gap-3 rounded-lg transition-opacity hover:opacity-80"
+                  >
+                    <Image
+                      src="/images/logo.png"
+                      alt=""
+                      width={36}
+                      height={36}
+                      className="shrink-0 rounded-full"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-heading text-lg font-bold text-white">
+                        {headerTitle}
+                      </p>
+                      <p className="text-xs text-gold-500">{headerSubtitle}</p>
+                    </div>
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={closeMobile}
+                    aria-label="Close menu"
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-white/60 active:bg-white/10"
+                  >
+                    <X className="h-5 w-5" />
+                  </button>
+                </div>
+
+                <div className="px-4 pb-3">
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-white/40" />
+                    <input /* mobile-layout-ok: borderless inside its own styled container; sized above */
+                      type="search"
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                      placeholder="Search pages…"
+                      aria-label="Search pages"
+                      // text-base, not text-sm: iOS zooms the whole viewport when
+                      // a focused input's font is under 16px, and it does not
+                      // zoom back out afterwards.
+                      className="h-11 w-full rounded-xl border border-white/10 bg-white/5 pl-9 pr-3 text-base text-white placeholder:text-white/40 focus:border-gold-500/60 focus:outline-none"
+                    />
                   </div>
-                </Link>
-                <button
-                  type="button"
-                  onClick={closeMobile}
-                  aria-label="Close menu"
-                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-white/60 active:bg-white/10"
-                >
-                  <X className="h-5 w-5" />
-                </button>
-              </div>
-
-              <div className="px-4 pb-3">
-                <div className="relative">
-                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-white/40" />
-                  <input /* mobile-layout-ok: borderless inside its own styled container; sized above */
-                    type="search"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    placeholder="Search pages…"
-                    aria-label="Search pages"
-                    // text-base, not text-sm: iOS zooms the whole viewport when
-                    // a focused input's font is under 16px, and it does not
-                    // zoom back out afterwards.
-                    className="h-11 w-full rounded-xl border border-white/10 bg-white/5 pl-9 pr-3 text-base text-white placeholder:text-white/40 focus:border-gold-500/60 focus:outline-none"
-                  />
                 </div>
               </div>
-            </div>
 
-            {/* Destinations */}
-            <nav className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 py-3">
-              {!ready ? null : searching ? (
-                results.length === 0 ? (
-                  <p className="px-3 py-8 text-center text-sm text-white/40">
-                    Nothing matches “{query.trim()}”.
-                  </p>
-                ) : (
-                  <div className="space-y-0.5">
-                    {results.map((r) => (
-                      <Link
-                        key={r.href}
-                        href={r.href}
-                        className="flex min-h-12 items-center gap-3 rounded-xl px-3 text-[15px] text-white/80 transition-colors active:bg-white/10"
-                      >
-                        <r.icon className="h-5 w-5 shrink-0" />
-                        <span className="min-w-0 flex-1 leading-tight">
-                          <span className="block truncate">{r.label}</span>
-                          <span className="block truncate text-[11px] text-white/40">
-                            {r.trail.join(" › ")}
+              {/* Destinations */}
+              <nav className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 py-3">
+                {!ready ? null : searching ? (
+                  results.length === 0 ? (
+                    <p className="px-3 py-8 text-center text-sm text-white/40">
+                      Nothing matches “{query.trim()}”.
+                    </p>
+                  ) : (
+                    <div className="space-y-0.5">
+                      {results.map((r) => (
+                        <Link
+                          key={r.href}
+                          href={r.href}
+                          className="flex min-h-12 items-center gap-3 rounded-xl px-3 text-[15px] text-white/80 transition-colors active:bg-white/10"
+                        >
+                          <r.icon className="h-5 w-5 shrink-0" />
+                          <span className="min-w-0 flex-1 leading-tight">
+                            <span className="block truncate">{r.label}</span>
+                            <span className="block truncate text-[11px] text-white/40">
+                              {r.trail.join(" › ")}
+                            </span>
                           </span>
-                        </span>
-                        <Badge count={badgeFor(r.href)} />
-                      </Link>
-                    ))}
-                  </div>
-                )
-              ) : (
-                sections.map((section) => {
-                  if (section.items.length === 0) return null;
-                  const open = isSectionOpen(section);
-                  const rolledUp = sectionBadgeCount(section);
-                  return (
-                    <div key={section.label} className="mb-2 last:mb-0">
-                      <button
-                        type="button"
-                        onClick={() => toggleSection(section)}
-                        aria-expanded={open}
-                        className="flex min-h-11 w-full items-center gap-2 rounded-xl px-3 text-[11px] font-semibold uppercase tracking-wider text-white/50 transition-colors active:bg-white/10"
-                      >
-                        <span className="flex-1 text-left">{section.label}</span>
-                        {/* A shut section must not swallow the reason to open
-                            it, so its descendants' badges surface here. */}
-                        {!open && <Badge count={rolledUp} />}
-                        <ChevronDown
-                          className={cn(
-                            "h-3.5 w-3.5 shrink-0 transition-transform duration-200",
-                            !open && "-rotate-90"
-                          )}
-                        />
-                      </button>
-                      {open && (
-                        <div className="mt-0.5 space-y-0.5">
-                          {section.items.map((item) => renderItem(item))}
-                        </div>
-                      )}
+                          <Badge count={badgeFor(r.href)} />
+                        </Link>
+                      ))}
                     </div>
-                  );
-                })
-              )}
-            </nav>
+                  )
+                ) : (
+                  sections.map((section) => {
+                    if (section.items.length === 0) return null;
+                    const open = isSectionOpen(section);
+                    const rolledUp = sectionBadgeCount(section);
+                    return (
+                      <div key={section.label} className="mb-2 last:mb-0">
+                        <button
+                          type="button"
+                          onClick={() => toggleSection(section)}
+                          aria-expanded={open}
+                          className="flex min-h-11 w-full items-center gap-2 rounded-xl px-3 text-[11px] font-semibold uppercase tracking-wider text-white/50 transition-colors active:bg-white/10"
+                        >
+                          <span className="flex-1 text-left">{section.label}</span>
+                          {/* A shut section must not swallow the reason to open
+                              it, so its descendants' badges surface here. */}
+                          {!open && <Badge count={rolledUp} />}
+                          <ChevronDown
+                            className={cn(
+                              "h-3.5 w-3.5 shrink-0 transition-transform duration-200",
+                              !open && "-rotate-90"
+                            )}
+                          />
+                        </button>
+                        {open && (
+                          <div className="mt-0.5 space-y-0.5">
+                            {section.items.map((item) => renderItem(item))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </nav>
 
-            {/* Footer */}
-            <div className="app-safe-b shrink-0 border-t border-white/10 bg-navy-900">
-              {footerExtra}
-              <div className="px-3 pt-3">
-                <ThemeToggle tone="sidebar" />
-              </div>
-              {/* Only offered when App Lock is on — a "Lock now" that does
-                  nothing because the feature is off is worse than no button. */}
-              {lockSettings.enabled && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    closeMobile();
-                    lock();
-                  }}
-                  className="mx-3 mt-2 flex min-h-11 w-[calc(100%-1.5rem)] items-center gap-3 rounded-xl px-3 text-sm text-white/70 active:bg-white/10"
-                >
-                  <Lock className="h-4 w-4 shrink-0" />
-                  Lock now
-                </button>
-              )}
-              <div className="flex items-center gap-2 px-3 py-3">
-                <Link
-                  href={settingsHref}
-                  className="flex min-h-12 flex-1 items-center gap-3 rounded-xl px-3 text-sm text-white/70 active:bg-white/10"
-                >
-                  <span className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-white/10 text-xs font-bold text-white">
-                    {profile?.avatar_url ? (
-                      <Image
-                        src={profile.avatar_url}
-                        alt=""
-                        width={32}
-                        height={32}
-                        className="h-8 w-8 object-cover"
-                      />
-                    ) : (
-                      initials
-                    )}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate font-medium text-white">
-                      {profile?.full_name ?? "Settings"}
+              {/* Footer */}
+              <div className="app-safe-b shrink-0 border-t border-white/10 bg-navy-900">
+                {footerExtra}
+                <div className="px-3 pt-3">
+                  <ThemeToggle tone="sidebar" />
+                </div>
+                {/* Only offered when App Lock is on — a "Lock now" that does
+                    nothing because the feature is off is worse than no button. */}
+                {lockSettings.enabled && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      closeMobile();
+                      lock();
+                    }}
+                    className="mx-3 mt-2 flex min-h-11 w-[calc(100%-1.5rem)] items-center gap-3 rounded-xl px-3 text-sm text-white/70 active:bg-white/10"
+                  >
+                    <Lock className="h-4 w-4 shrink-0" />
+                    Lock now
+                  </button>
+                )}
+                <div className="flex items-center gap-2 px-3 py-3">
+                  <Link
+                    href={settingsHref}
+                    className="flex min-h-12 flex-1 items-center gap-3 rounded-xl px-3 text-sm text-white/70 active:bg-white/10"
+                  >
+                    <span className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-white/10 text-xs font-bold text-white">
+                      {profile?.avatar_url ? (
+                        <Image
+                          src={profile.avatar_url}
+                          alt=""
+                          width={32}
+                          height={32}
+                          className="h-8 w-8 object-cover"
+                        />
+                      ) : (
+                        initials
+                      )}
                     </span>
-                    <span className="block truncate text-[11px] capitalize text-white/40">
-                      {profile?.role ?? "Account"}
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate font-medium text-white">
+                        {profile?.full_name ?? "Settings"}
+                      </span>
+                      <span className="block truncate text-[11px] capitalize text-white/40">
+                        {profile?.role ?? "Account"}
+                      </span>
                     </span>
-                  </span>
-                  <Settings className="h-4 w-4 shrink-0 text-white/40" />
-                </Link>
-                <button
-                  type="button"
-                  onClick={handleLogout}
-                  aria-label="Sign out"
-                  className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl text-red-400 active:bg-red-500/10"
-                >
-                  <LogOut className="h-5 w-5" />
-                </button>
+                    <Settings className="h-4 w-4 shrink-0 text-white/40" />
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    aria-label="Sign out"
+                    className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl text-red-400 active:bg-red-500/10"
+                  >
+                    <LogOut className="h-5 w-5" />
+                  </button>
+                </div>
               </div>
-            </div>
-          </motion.div>
-        </div>
-      )}
-    </AnimatePresence>,
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+    </MotionConfig>,
     document.body
   );
 }

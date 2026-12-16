@@ -1,11 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@nkps/shared/lib/supabase/server";
-import { createAdminClient } from "@nkps/shared/lib/supabase/admin";
+import { fetchAllRows } from "@nkps/shared/lib/fetch-all-rows";
 import { nonScholasticAssessmentsBulkSchema } from "@nkps/shared/lib/validations";
+import { teacherCanAccessClass } from "@/lib/teacher-scope";
 import {
-  getTeacherIdForUser,
-  teacherCanAccessClass,
-} from "@/lib/teacher-scope";
+  authorizeMarksCaller,
+  checkMarksUnlocked,
+  checkStudentsInClass,
+  loadExamTarget,
+} from "@/lib/marks-entry";
+import { editorReader } from "@/lib/editor-reader";
 
 // GET /api/non-scholastic-assessments?class_id=&exam_type_id=&sub_subject_id=&student_id=
 // Returns assessments matching the filters. RLS handles role-based access.
@@ -24,23 +28,26 @@ export async function GET(request: NextRequest) {
   const subSubjectId = params.get("sub_subject_id");
   const studentId = params.get("student_id");
 
-  let query = supabase
-    .from("non_scholastic_assessments")
-    .select(
-      "id, student_id, class_id, exam_type_id, sub_subject_id, grade_label, remarks, is_published, updated_at"
-    );
-
-  if (classId) query = query.eq("class_id", classId);
-  if (examTypeId) query = query.eq("exam_type_id", examTypeId);
-  if (subSubjectId) query = query.eq("sub_subject_id", subSubjectId);
-  if (studentId) query = query.eq("student_id", studentId);
-
-  const { data, error } = await query;
+  const reader = await editorReader(supabase, user.id, "non_scholastic_entry");
+  // Paged: a large class with many indicators passes the 1,000 rows one
+  // response can carry, and missing grades would show as blank cells.
+  const { data, error } = await fetchAllRows((from, to) => {
+    let query = reader
+      .from("non_scholastic_assessments")
+      .select(
+        "id, student_id, class_id, exam_type_id, sub_subject_id, grade_label, remarks, is_published, updated_at"
+      );
+    if (classId) query = query.eq("class_id", classId);
+    if (examTypeId) query = query.eq("exam_type_id", examTypeId);
+    if (subSubjectId) query = query.eq("sub_subject_id", subSubjectId);
+    if (studentId) query = query.eq("student_id", studentId);
+    return query.order("id").range(from, to);
+  });
   if (error) {
     console.error("[non-scholastic-assessments.GET] list:", error);
     return NextResponse.json({ error: "Failed to load non-scholastic assessments" }, { status: 500 });
   }
-  return NextResponse.json({ data: data ?? [] });
+  return NextResponse.json({ data });
 }
 
 // POST /api/non-scholastic-assessments
@@ -48,33 +55,11 @@ export async function GET(request: NextRequest) {
 // A null grade_label clears the existing assessment row.
 export async function POST(request: Request) {
   try {
-    const supabase = await createClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-    if (!user) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    const caller = await authorizeMarksCaller("non_scholastic_entry");
+    if (!caller.ok) {
+      return NextResponse.json({ error: caller.error }, { status: caller.status });
     }
-
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("role")
-      .eq("id", user.id)
-      .single();
-    if (!profile) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-    if (profile.role !== "admin" && profile.role !== "teacher") {
-      const { data: perm } = await supabase
-        .from("editor_permissions")
-        .select("feature_key")
-        .eq("editor_id", user.id)
-        .eq("feature_key", "non_scholastic_entry")
-        .maybeSingle();
-      if (!perm) {
-        return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-      }
-    }
+    const { admin } = caller;
 
     const body = await request.json();
     const parsed = nonScholasticAssessmentsBulkSchema.safeParse(body);
@@ -97,23 +82,37 @@ export async function POST(request: Request) {
     // weeks. If a class-level scope is needed in the future, add a
     // `non_scholastic_entry_class_ids` mapping similar to the timetable
     // approach rather than splitting the feature_key.
-    if (profile.role === "teacher") {
-      const teacherId = await getTeacherIdForUser(supabase, user.id);
-      if (
-        !teacherId ||
-        !(await teacherCanAccessClass(supabase, teacherId, class_id))
-      ) {
-        return NextResponse.json(
-          { error: "You don't have access to this class" },
-          { status: 403 }
-        );
-      }
+    if (
+      caller.teacherId &&
+      !(await teacherCanAccessClass(admin, caller.teacherId, class_id))
+    ) {
+      return NextResponse.json(
+        { error: "You don't have access to this class" },
+        { status: 403 }
+      );
+    }
+
+    const exam = await loadExamTarget(admin, class_id, exam_type_id);
+    if (!exam.ok) {
+      return NextResponse.json({ error: exam.error }, { status: exam.status });
+    }
+    const studentIds = entries.map((e) => e.student_id);
+    const problem =
+      (await checkStudentsInClass(admin, class_id, studentIds)) ??
+      (await checkMarksUnlocked(caller, {
+        classId: class_id,
+        examTypeId: exam_type_id,
+        academicYearId: exam.academicYearId,
+        studentIds,
+      }));
+    if (problem) {
+      return NextResponse.json({ error: problem.error }, { status: problem.status });
     }
 
     // Resolve applicable grade scale per sub_subject_id referenced in this batch.
     // Preference order: sub_subject.grade_scale_id → non-scholastic default scale.
     const subSubjectIds = Array.from(new Set(entries.map((e) => e.sub_subject_id)));
-    const { data: subSubjects } = await supabase
+    const { data: subSubjects } = await admin
       .from("non_scholastic_sub_subjects")
       .select("id, grade_scale_id")
       .in("id", subSubjectIds);
@@ -124,7 +123,7 @@ export async function POST(request: Request) {
     }
 
     // Find the non-scholastic default scale (one per deployment).
-    const { data: defaultScale } = await supabase
+    const { data: defaultScale } = await admin
       .from("grade_scales")
       .select("id")
       .eq("scope", "non_scholastic")
@@ -142,7 +141,7 @@ export async function POST(request: Request) {
 
     let labelsByScale = new Map<string, Set<string>>();
     if (scaleIdsToLoad.size > 0) {
-      const { data: bands } = await supabase
+      const { data: bands } = await admin
         .from("grade_bands")
         .select("grade_scale_id, label")
         .in("grade_scale_id", Array.from(scaleIdsToLoad));
@@ -199,7 +198,7 @@ export async function POST(request: Request) {
         sub_subject_id: e.sub_subject_id,
         grade_label: e.grade_label,
         remarks: e.remarks ?? null,
-        entered_by: user.id,
+        entered_by: caller.userId,
       });
     }
 
@@ -209,13 +208,6 @@ export async function POST(request: Request) {
         { status: 400 }
       );
     }
-
-    // Editors (role 'staff') hold the `non_scholastic_entry` permission but the
-    // table has no RLS policy for their role, so the RLS-bound cookie client
-    // silently drops their writes. Execute the write/clear on the service-role
-    // client. All auth/permission/teacher-scope checks above remain on the
-    // cookie client and are unchanged.
-    const admin = createAdminClient();
 
     let upsertedCount = 0;
     if (toUpsert.length > 0) {
@@ -247,6 +239,7 @@ export async function POST(request: Request) {
         const { error: delErr, count } = await admin
           .from("non_scholastic_assessments")
           .delete({ count: "exact" })
+          .eq("class_id", class_id)
           .eq("exam_type_id", exam_type_id)
           .eq("sub_subject_id", subSubjectId)
           .in("student_id", studentIds);

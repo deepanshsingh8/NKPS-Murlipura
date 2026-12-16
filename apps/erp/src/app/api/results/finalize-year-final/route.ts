@@ -4,7 +4,14 @@ import {
   finalizeYearFinalSchema,
   unpublishMarksheetSchema,
 } from "@nkps/shared/lib/validations";
-import { buildYearFinalSnapshot } from "@/lib/marksheet-snapshot";
+import {
+  buildYearFinalSnapshot,
+  loadYearFinalCohort,
+} from "@/lib/marksheet-snapshot";
+import { YEAR_ROSTER_STATUSES } from "@/lib/class-roster";
+
+// One snapshot per student, each several reads and a write.
+export const maxDuration = 120;
 
 // POST /api/results/finalize-year-final
 // Body: { class_id, academic_year_id, student_ids?, unpublish_reason_on_refinalize? }
@@ -35,13 +42,14 @@ export async function POST(request: Request) {
     unpublish_reason_on_refinalize,
   } = parsed.data;
 
-  // Resolve target students from the class's active enrollments for this year.
+  // Resolve target students from the class roster, including students already
+  // marked passed or failed.
   const { data: enrollments, error: enrErr } = await admin
     .from("student_enrollments")
     .select("student_id")
     .eq("class_id", class_id)
     .eq("academic_year_id", academic_year_id)
-    .eq("status", "active");
+    .in("status", YEAR_ROSTER_STATUSES);
   if (enrErr) {
     console.error("[finalize-year-final] enrollment fetch:", enrErr);
     return NextResponse.json(
@@ -49,22 +57,22 @@ export async function POST(request: Request) {
       { status: 500 }
     );
   }
-  const activeSet = new Set((enrollments ?? []).map((e) => e.student_id as string));
+  const rosterSet = new Set((enrollments ?? []).map((e) => e.student_id as string));
   const targetStudents =
     student_ids && student_ids.length > 0
-      ? student_ids.filter((id) => activeSet.has(id))
-      : Array.from(activeSet);
+      ? student_ids.filter((id) => rosterSet.has(id))
+      : Array.from(rosterSet);
 
   if (targetStudents.length === 0) {
     return NextResponse.json(
-      { error: "No active students in scope" },
+      { error: "No students in this class to finalize" },
       { status: 400 }
     );
   }
 
   // Same up-front re-finalize check as the per-exam route — force the caller
   // to supply a reason when any target student has a live year-final row.
-  const { data: priorActive } = await admin
+  const { data: priorActive, error: priorErr } = await admin
     .from("marksheet_publications")
     .select("student_id")
     .eq("class_id", class_id)
@@ -72,6 +80,13 @@ export async function POST(request: Request) {
     .eq("kind", "year_final")
     .in("student_id", targetStudents)
     .is("unpublished_at", null);
+  if (priorErr) {
+    console.error("[finalize-year-final] prior marksheets:", priorErr);
+    return NextResponse.json(
+      { error: "Could not check existing marksheets. Nothing was finalized." },
+      { status: 500 }
+    );
+  }
   const hasPriorActive = (priorActive?.length ?? 0) > 0;
   if (hasPriorActive && !unpublish_reason_on_refinalize) {
     return NextResponse.json(
@@ -85,6 +100,14 @@ export async function POST(request: Request) {
   }
   const refinalizeReason = unpublish_reason_on_refinalize ?? "re-finalized";
 
+  // Ranks need the whole class, even when only some students are finalized.
+  const cohort = await loadYearFinalCohort(
+    admin,
+    class_id,
+    academic_year_id,
+    Array.from(rosterSet)
+  );
+
   let finalized = 0;
   let refinalized = 0;
   let skipped = 0;
@@ -95,7 +118,8 @@ export async function POST(request: Request) {
       const snapshot = await buildYearFinalSnapshot(
         admin,
         studentId,
-        academic_year_id
+        academic_year_id,
+        cohort
       );
       if (!snapshot) {
         skipped++;
@@ -133,13 +157,15 @@ export async function POST(request: Request) {
     }
   }
 
-  await admin.from("publish_events").insert({
+  const { error: auditErr } = await admin.from("publish_events").insert({
     event_type:
       refinalized > 0 ? "re_finalize_year_final" : "finalize_year_final",
     class_id,
     actor_id: user.id,
     note: `Year-final: ${finalized} (${refinalized} re-finalized, ${skipped} skipped, ${errors.length} errors)`,
   });
+  // Already done at this point; only the history entry is missing.
+  if (auditErr) console.error("[finalize-year-final] publish_events:", auditErr);
 
   return NextResponse.json({
     success: true,
@@ -202,12 +228,14 @@ export async function DELETE(request: Request) {
   }
   const affected = data?.length ?? 0;
 
-  await admin.from("publish_events").insert({
+  const { error: auditErr } = await admin.from("publish_events").insert({
     event_type: "unpublish_year_final",
     class_id,
     actor_id: user.id,
     note: `Unpublished ${affected} year-final marksheets · reason: ${unpublish_reason}`,
   });
+  // Already done at this point; only the history entry is missing.
+  if (auditErr) console.error("[finalize-year-final] publish_events:", auditErr);
 
   return NextResponse.json({ success: true, affected });
 }

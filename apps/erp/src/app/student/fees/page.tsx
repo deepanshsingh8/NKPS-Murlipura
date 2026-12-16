@@ -18,15 +18,20 @@ import {
   TableHeader,
   TableRow,
 } from "@nkps/shared/components/ui/table";
-import { Button } from "@nkps/shared/components/ui/button";
-import { CreditCard, CheckCircle, AlertCircle, Loader2, Download } from "lucide-react";
+import { CreditCard, CheckCircle, AlertCircle } from "lucide-react";
 import {
   computeDuesBreakdown,
   resolveBillingCutoff,
   resolveEffectiveFeeLines,
   resolveStudentType,
+  formatFeeMonth,
+  isDiscountPayment,
+  paymentDisplayAmount,
+  sessionMonths,
 } from "@/lib/fees";
+import { loadTransportPeriods } from "@/lib/transport-history";
 import type { StopFeeLookup } from "@/lib/fees";
+import { ReceiptDownloadButton } from "@/components/ReceiptDownloadButton";
 import type {
   FeeStructure,
   FeePayment,
@@ -34,6 +39,8 @@ import type {
   TransportDirection,
   EffectiveFeeLine,
 } from "@nkps/shared/types";
+import { PageHandoff } from "@/components/portal/PageHandoff";
+import { FeesSkeleton } from "@/components/portal/skeletons";
 
 const formatCurrency = (amount: number) =>
   new Intl.NumberFormat("en-IN", {
@@ -92,7 +99,7 @@ export default function StudentFeesPage() {
       const { data: enrollment } = await supabase
         .from("student_enrollments")
         .select(
-          "class_id, stream_id, academic_year_id, has_transport, bus_stop_id, transport_direction, transport_fee_override, status, exit_date, status_changed_at, classes(name)"
+          "id, class_id, stream_id, academic_year_id, has_transport, bus_stop_id, transport_direction, transport_fee_override, status, exit_date, status_changed_at, classes(name)"
         )
         .eq("student_id", studentId)
         .order("enrollment_date", { ascending: false })
@@ -193,6 +200,15 @@ export default function StudentFeesPage() {
           frequency: row.frequency,
           is_active: row.is_active,
         }));
+        // The transport history (migration 140): each month's bus fee at the
+        // stop actually used, and the months ridden after leaving the bus —
+        // the same figures the school office sees.
+        const enrollmentId = (enrollment?.id as string | undefined) ?? null;
+        const periods = enrollmentId
+          ? (await loadTransportPeriods(supabase, { enrollmentIds: [enrollmentId] })).get(
+              enrollmentId
+            ) ?? []
+          : [];
         const resolved = resolveEffectiveFeeLines({
           structures: (structuresData as FeeStructure[]) ?? [],
           studentStreamId: streamId,
@@ -202,6 +218,12 @@ export default function StudentFeesPage() {
           direction,
           feeOverride,
           stopFees,
+          transportPeriods: periods,
+          sessionMonthList:
+            year?.start_date && year?.end_date
+              ? sessionMonths(year.start_date, year.end_date)
+              : [],
+          admissionDate: (studentRow?.admission_date as string | null) ?? null,
         });
         setFeeLines(resolved);
       }
@@ -236,13 +258,7 @@ export default function StudentFeesPage() {
     fetchData();
   }, []);
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-8 w-8 animate-spin text-navy-900 dark:text-white" />
-      </div>
-    );
-  }
+  if (loading) return <PageHandoff loading skeleton={<FeesSkeleton />} />;
 
   // Two different questions, so two different totals:
   //   totalFees      — the whole year's obligation (annualized).
@@ -294,7 +310,7 @@ export default function StudentFeesPage() {
       .filter((id): id is string => Boolean(id))
   );
 
-  return (
+  const content = (
     <div className="space-y-8">
       <div>
         <h1 className="font-heading text-2xl font-bold text-navy-900 dark:text-white">
@@ -438,6 +454,7 @@ export default function StudentFeesPage() {
                 <TableRow>
                   <TableHead>Date</TableHead>
                   <TableHead>Type</TableHead>
+                  <TableHead>Month</TableHead>
                   <TableHead>Amount</TableHead>
                   <TableHead>Receipt</TableHead>
                   <TableHead className="text-right">Download</TableHead>
@@ -452,25 +469,25 @@ export default function StudentFeesPage() {
                         ? `Transport — ${p.bus_stop.name}`
                         : p.fee_structure?.fee_type ?? "--"}
                     </TableCell>
-                    <TableCell>{formatCurrency(p.amount_paid)}</TableCell>
+                    <TableCell className="whitespace-nowrap">
+                      {formatFeeMonth(p.month) ?? "--"}
+                    </TableCell>
+                    <TableCell>
+                      {formatCurrency(paymentDisplayAmount(p))}
+                      {isDiscountPayment(p) && (
+                        <span className="block text-[11px] text-gray-500 dark:text-gray-400">
+                          discount
+                        </span>
+                      )}
+                    </TableCell>
                     <TableCell className="font-mono text-xs">
                       {p.receipt_number ?? "--"}
                     </TableCell>
                     <TableCell className="text-right">
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        onClick={() =>
-                          window.open(
-                            `/api/fees/receipt?payment_id=${p.id}`,
-                            "_blank",
-                            "noopener"
-                          )
-                        }
-                        title="Download fee receipt"
-                      >
-                        <Download className="h-4 w-4" />
-                      </Button>
+                      <ReceiptDownloadButton
+                        paymentId={p.id}
+                        receiptNumber={p.receipt_number ?? null}
+                      />
                     </TableCell>
                   </TableRow>
                 ))}
@@ -481,4 +498,6 @@ export default function StudentFeesPage() {
       </Card>
     </div>
   );
+
+  return <PageHandoff skeleton={<FeesSkeleton />}>{content}</PageHandoff>;
 }

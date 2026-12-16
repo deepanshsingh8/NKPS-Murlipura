@@ -6,6 +6,10 @@ import { useMountOnceOpen } from "@nkps/shared/lib/hooks/use-mount-once-open";
 import { useEffect, useState, useCallback, useMemo } from "react";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { Button } from "@nkps/shared/components/ui/button";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { GlideIndicator } from "@nkps/shared/components/ui/glide-indicator";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { TableSkeleton } from "@/components/admin/TableSkeleton";
 import { Input } from "@nkps/shared/components/ui/input";
 import { Label } from "@nkps/shared/components/ui/label";
 import { Badge } from "@nkps/shared/components/ui/badge";
@@ -79,6 +83,7 @@ import { ClassSubjectsDialog } from "@/components/ClassSubjectsDialog";
 import { ClassBandPicker } from "@/components/ClassBandPicker";
 import { WingApplyDialog } from "@/components/WingApplyDialog";
 import type { Class, Subject, Teacher, Stream } from "@nkps/shared/types";
+import { ClassSelect } from "@/components/ClassSelect";
 
 type Tab = "subjects" | "assignments" | "streams" | "teachers";
 
@@ -631,7 +636,13 @@ export default function AdminSubjectsPage() {
     const consequence = willRemove
       ? `This also removes ${willRemove}.`
       : "This also removes its class assignments, stream links and timetable periods.";
-    if (!confirm(`Delete the subject "${subject.name}"?\n\n${consequence}\n\nThis cannot be undone.`))
+    if (
+      !(await confirmAction({
+        title: `Delete the subject "${subject.name}"?`,
+        description: `${consequence}\n\nThis cannot be undone.`,
+        confirmLabel: "Delete subject",
+      }))
+    )
       return;
 
     setDeletingSubjectId(subject.id);
@@ -659,9 +670,11 @@ export default function AdminSubjectsPage() {
 
   const handleRemoveAssignment = async (row: AssignmentRow) => {
     if (
-      !confirm(
-        `Remove ${row.subject_name} from ${formatClassName({ name: row.class_name, section: row.class_section, stream_name: row.stream_name })}? This will also remove all student-subject links.`
-      )
+      !(await confirmAction({
+        title: `Remove ${row.subject_name} from ${formatClassName({ name: row.class_name, section: row.class_section, stream_name: row.stream_name })}?`,
+        description: "This will also remove all student-subject links.",
+        confirmLabel: "Remove subject",
+      }))
     )
       return;
 
@@ -971,9 +984,11 @@ export default function AdminSubjectsPage() {
 
     const willRemove = deps ? describeDependencies(deps.cascade) : "";
     if (
-      !confirm(
-        `Delete the stream "${stream.name}"?${willRemove ? `\n\nThis also removes ${willRemove}.` : ""}\n\nThis cannot be undone.`
-      )
+      !(await confirmAction({
+        title: `Delete the stream "${stream.name}"?`,
+        description: `${willRemove ? `This also removes ${willRemove}.\n\n` : ""}This cannot be undone.`,
+        confirmLabel: "Delete stream",
+      }))
     )
       return;
 
@@ -1512,16 +1527,22 @@ export default function AdminSubjectsPage() {
           Teacher Subjects sat off the right edge with nothing to say it was
           there — the page appeared to have three tabs. A 2×2 grid below `sm`
           shows all four at once. */}
-      <div className="grid grid-cols-2 gap-1 rounded-xl bg-gray-100 p-1 sm:flex sm:w-fit sm:items-center dark:bg-muted"> {/* mobile-layout-ok: 2x2 below sm, a row above — four short tab labels */}
+      <div className="relative isolate grid grid-cols-2 gap-1 rounded-xl bg-gray-100 p-1 sm:flex sm:w-fit sm:items-center dark:bg-muted"> {/* mobile-layout-ok: 2x2 below sm, a row above — four short tab labels */}
+        {/* Only where the tabs are one row; the 2x2 keeps its own fill. */}
+        <GlideIndicator
+          activeKey={tab}
+          className="hidden rounded-lg bg-white shadow-sm sm:block dark:bg-card"
+        />
         {TABS.map(({ id, label, icon: Icon }) => (
           <button
             key={id}
             onClick={() => setTab(id)}
+            data-glide-active={tab === id || undefined}
             aria-current={tab === id ? "page" : undefined}
             className={cn(
               "flex min-w-0 items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-medium transition-all duration-200 sm:justify-start sm:px-4",
               tab === id
-                ? "bg-white dark:bg-card text-navy-900 dark:text-white shadow-sm"
+                ? "text-navy-900 dark:text-white max-sm:bg-white max-sm:shadow-sm max-sm:dark:bg-card"
                 : "text-gray-500 dark:text-gray-400 hover:text-navy-900 dark:hover:text-white"
             )}
           >
@@ -1569,11 +1590,8 @@ export default function AdminSubjectsPage() {
               </button>
             ))}
           </div>
-          {subjectsLoading ? (
-            <div className="flex justify-center py-12">
-              <Loader2 className="h-6 w-6 animate-spin text-gray-400 dark:text-gray-500" />
-            </div>
-          ) : subjects.length === 0 ? (
+          <SkeletonHandoff loading={subjectsLoading} skeleton={<TableSkeleton toolbar columns={6} />}>
+          {() => subjects.length === 0 ? (
             <p className="text-center py-12 text-gray-500 dark:text-gray-400">
               No subjects found. Add one to get started.
             </p>
@@ -1698,6 +1716,7 @@ export default function AdminSubjectsPage() {
             </Table>
             </>
           )}
+          </SkeletonHandoff>
         </div>
       )}
 
@@ -1706,12 +1725,20 @@ export default function AdminSubjectsPage() {
       {/* ════════════════════════════════════════════════ */}
       {tab === "assignments" && (
         <div className="space-y-4">
-          {assignmentsLoading ? (
-            <div className="flex items-center justify-center h-64">
-              <Loader2 className="h-8 w-8 animate-spin text-navy-900 dark:text-white" />
-            </div>
-          ) : (
-            <>
+          <SkeletonHandoff
+            loading={assignmentsLoading}
+            skeleton={
+              <div className="space-y-4">
+                <div className="h-48 animate-pulse rounded-2xl bg-gray-200 dark:bg-muted" />
+                <div className="h-14 animate-pulse rounded-2xl bg-gray-200 dark:bg-muted" />
+                <div className="erp-table-container p-6">
+                  <TableSkeleton toolbar columns={6} />
+                </div>
+              </div>
+            }
+          >
+          {() => (
+            <div className="space-y-4">
               {/* ── Manage by class ──
                   The class-first entry point. Assigning subjects one dialog at
                   a time meant eleven saves to set up one class; pick a class
@@ -1826,34 +1853,12 @@ export default function AdminSubjectsPage() {
                   )}
                 >
                   <div className="w-full sm:w-52">
-                    <Select
-                      value={filterClassId || "all"}
-                      items={[
-                        { value: "all", label: "All Classes" },
-                        ...classes.map((c) => ({ value: c.id, label: formatClassName(c) })),
-                      ]}
-                      onValueChange={(val) =>
-                        setFilterClassId(!val || val === "all" ? "" : val)
-                      }
-                    >
-                      <SelectTrigger>
-                        <SelectValue placeholder="All Classes" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="all" label="All Classes">
-                          All Classes
-                        </SelectItem>
-                        {classes.map((c) => (
-                          <SelectItem
-                            key={c.id}
-                            value={c.id}
-                            label={formatClassName(c)}
-                          >
-                            {formatClassName(c)}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
+                    <ClassSelect
+                      classes={classes}
+                      allLabel="All classes"
+                      value={filterClassId}
+                      onValueChange={setFilterClassId}
+                    />
                   </div>
                   <div className="w-full sm:w-52">
                     <Select
@@ -2038,8 +2043,9 @@ export default function AdminSubjectsPage() {
                   </div>
                 )}
               </div>
-            </>
+            </div>
           )}
+          </SkeletonHandoff>
         </div>
       )}
 
@@ -2048,15 +2054,28 @@ export default function AdminSubjectsPage() {
       {/* ════════════════════════════════════════════════ */}
       {tab === "streams" && (
         <div className="space-y-4">
-          {streamsLoading ? (
-            <div className="flex items-center justify-center h-64">
-              <Loader2 className="h-8 w-8 animate-spin text-navy-900 dark:text-white" />
-            </div>
-          ) : (
-            // Streams and wings are the same table with different meanings
-            // (migration 118), so they render as two labelled sections rather
-            // than one undifferentiated grid.
-            [
+          <SkeletonHandoff
+            loading={streamsLoading}
+            skeleton={
+              <div className="space-y-3">
+                <div className="h-9 w-72 max-w-full animate-pulse rounded bg-gray-200 dark:bg-muted" />
+                <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+                  {[0, 1, 2].map((i) => (
+                    <div
+                      key={i}
+                      className="h-52 animate-pulse rounded-2xl bg-gray-200 dark:bg-muted"
+                    />
+                  ))}
+                </div>
+              </div>
+            }
+          >
+          {() => (
+            <div className="space-y-4">
+            {/* Streams and wings are the same table with different meanings
+            (migration 118), so they render as two labelled sections rather
+            than one undifferentiated grid. */}
+            {[
               {
                 key: "stream" as const,
                 title: "Academic streams",
@@ -2242,8 +2261,10 @@ export default function AdminSubjectsPage() {
             </div>
               )}
             </div>
-            ))
+            ))}
+            </div>
           )}
+          </SkeletonHandoff>
 
           {/* Info box about streams */}
           <div className="rounded-xl border border-blue-200 dark:border-blue-900/30 bg-blue-50/50 dark:bg-blue-950/10 p-4">
@@ -2345,11 +2366,8 @@ export default function AdminSubjectsPage() {
 
           {/* Table */}
           <div className="erp-table-container p-6">
-            {teacherSubjectsLoading ? (
-              <div className="flex justify-center py-12">
-                <Loader2 className="h-6 w-6 animate-spin text-gray-400" />
-              </div>
-            ) : teacherSubjectRows.length === 0 ? (
+            <SkeletonHandoff loading={teacherSubjectsLoading} skeleton={<TableSkeleton toolbar columns={5} />}>
+            {() => teacherSubjectRows.length === 0 ? (
               <div className="text-center py-12 text-gray-400 dark:text-gray-500">
                 <Users className="h-10 w-10 mx-auto mb-3 opacity-50" />
                 <p className="text-sm">
@@ -2459,6 +2477,7 @@ export default function AdminSubjectsPage() {
                 </Table>
               </div>
             )}
+            </SkeletonHandoff>
           </div>
         </div>
       )}

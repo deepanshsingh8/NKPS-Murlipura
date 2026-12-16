@@ -14,7 +14,9 @@
 //   • Upserts into `results` with onConflict on (student_id, subject_id,
 //     exam_type_id) so re-imports overwrite rather than duplicate.
 
+import { fetchAllRows } from "@nkps/shared/lib/fetch-all-rows";
 import { NextRequest, NextResponse } from "next/server";
+import { dbErrorMessage, dbErrorResponse } from "@nkps/shared/lib/api-errors";
 import { classSortOrder } from "@nkps/shared/lib/constants";
 import { randomUUID } from "node:crypto";
 import { verifyAdminOrEditorWithUser } from "@nkps/shared/lib/verify-admin";
@@ -146,16 +148,23 @@ export async function POST(req: NextRequest) {
         .from("classes")
         .select("id, name, section, stream_id")
         .eq("academic_year_id", academicYearId),
-      admin.from("students").select("id, admission_no"),
+      // Paged: past 1,000 students the rest would be reported as "not found".
+      fetchAllRows<{ id: string; admission_no: string | null }>((from, to) =>
+        admin.from("students").select("id, admission_no").order("id").range(from, to)
+      ),
       admin.from("subjects").select("id, name"),
       admin
         .from("exam_types")
         .select("id, name, max_marks")
         .eq("academic_year_id", academicYearId),
     ]);
-  for (const r of [streamsRes, classesRes, studentsRes, subjectsRes, examTypesRes]) {
+  if (studentsRes.error) {
+    console.error("[results.historical-import] students:", studentsRes.error);
+    return NextResponse.json({ error: "Could not load the student list" }, { status: 500 });
+  }
+  for (const r of [streamsRes, classesRes, subjectsRes, examTypesRes]) {
     if (r.error) {
-      return NextResponse.json({ error: r.error.message }, { status: 500 });
+      return dbErrorResponse(r.error, "results/historical-import load lookups");
     }
   }
 
@@ -174,7 +183,7 @@ export async function POST(req: NextRequest) {
     classesByKey.set(classKey(c.name, c.section, c.stream_id), c);
   }
   const studentsByAdm = new Map<string, string>();
-  for (const s of studentsRes.data ?? []) {
+  for (const s of studentsRes.data) {
     if (s.admission_no) studentsByAdm.set(String(s.admission_no), s.id as string);
   }
   const subjectsByKey = new Map<string, string>();
@@ -307,7 +316,7 @@ export async function POST(req: NextRequest) {
       .select("id, name");
     if (streamInsErr) {
       return NextResponse.json(
-        { error: `Failed to create streams: ${streamInsErr.message}` },
+        { error: `Failed to create streams: ${dbErrorMessage(streamInsErr, "results/historical-import")}` },
         { status: 500 }
       );
     }
@@ -346,7 +355,7 @@ export async function POST(req: NextRequest) {
       .select("id, name, section, stream_id");
     if (classInsErr) {
       return NextResponse.json(
-        { error: `Failed to create classes: ${classInsErr.message}` },
+        { error: `Failed to create classes: ${dbErrorMessage(classInsErr, "results/historical-import")}` },
         { status: 500 }
       );
     }
@@ -415,7 +424,7 @@ export async function POST(req: NextRequest) {
       });
     if (enrollErr) {
       return NextResponse.json(
-        { error: `Failed to create enrollments: ${enrollErr.message}` },
+        { error: `Failed to create enrollments: ${dbErrorMessage(enrollErr, "results/historical-import")}` },
         { status: 500 }
       );
     }
@@ -436,7 +445,7 @@ export async function POST(req: NextRequest) {
       .select("id, name");
     if (insErr) {
       return NextResponse.json(
-        { error: `Failed to create subjects: ${insErr.message}` },
+        { error: `Failed to create subjects: ${dbErrorMessage(insErr, "results/historical-import")}` },
         { status: 500 }
       );
     }
@@ -463,7 +472,7 @@ export async function POST(req: NextRequest) {
       .single();
     if (insErr || !inserted) {
       return NextResponse.json(
-        { error: `Failed to create exam_type "${name}": ${insErr?.message ?? "no data"}` },
+        { error: `Failed to create exam_type "${name}": ${insErr ? dbErrorMessage(insErr, "results/historical-import exam_type") : "no data"}` },
         { status: 500 }
       );
     }
@@ -536,7 +545,9 @@ export async function POST(req: NextRequest) {
       })
       .select("id");
     if (chunkErr) {
-      insertErrors.push(chunkErr.message);
+      insertErrors.push(
+        `Records ${i + 1}–${i + chunk.length}: ${dbErrorMessage(chunkErr, "results/historical-import insert")}`
+      );
       continue;
     }
     const insertedCount = (inserted ?? []).length;

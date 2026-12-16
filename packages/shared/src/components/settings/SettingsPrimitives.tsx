@@ -1,5 +1,6 @@
 "use client";
 
+import { Switch } from "@nkps/shared/components/ui/switch";
 import { cn } from "@nkps/shared/lib/utils";
 
 // The furniture every settings screen is made of: a titled group of rows, and
@@ -86,14 +87,7 @@ export function SettingsRow({
   );
 }
 
-/**
- * An on/off switch.
- *
- * Hand-rolled because the shadcn set in this repo has no Switch — and a
- * checkbox reads as "tick this to agree", where a switch reads as "this is on".
- * Built on a real <button role="switch"> so it is keyboard- and
- * screen-reader-correct rather than a styled div.
- */
+/** The shared switch, with the label and callback shape settings rows use. */
 export function SettingsSwitch({
   checked,
   onChange,
@@ -106,28 +100,11 @@ export function SettingsSwitch({
   disabled?: boolean;
 }) {
   return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
+    <Switch
+      checked={checked}
+      onCheckedChange={(next) => onChange(next)}
       aria-label={label}
       disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={cn(
-        "relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors",
-        "focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-card",
-        disabled && "cursor-not-allowed opacity-50",
-        checked
-          ? "bg-navy-900 dark:bg-gold-500"
-          : "bg-gray-200 dark:bg-muted"
-      )}
-    >
-      <span
-        className={cn(
-          "inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform dark:bg-navy-900",
-          checked ? "translate-x-6" : "translate-x-1"
-        )}
-      />
-    </button>
+    />
   );
 }

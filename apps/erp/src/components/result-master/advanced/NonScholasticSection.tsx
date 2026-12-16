@@ -1,7 +1,7 @@
 "use client";
 
 import { Label } from "@nkps/shared/components/ui/label";
-import { Checkbox } from "@nkps/shared/components/ui/checkbox";
+import { Switch } from "@nkps/shared/components/ui/switch";
 import {
   Card,
   CardContent,
@@ -45,12 +45,12 @@ export function NonScholasticSection({
         </p>
       </CardHeader>
       <CardContent className="grid grid-cols-1 md:grid-cols-[auto_1fr] gap-4 md:items-end">
-        <div className="flex items-center gap-2">
-          <Checkbox
+        <div className="flex items-center gap-3">
+          <Switch
             id="include-ns"
             checked={include}
             onCheckedChange={(v) =>
-              onChange({ include_non_scholastic: Boolean(v) })
+              onChange({ include_non_scholastic: v })
             }
           />
           <Label

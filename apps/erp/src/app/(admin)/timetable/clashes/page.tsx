@@ -17,7 +17,9 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { createClient } from "@nkps/shared/lib/supabase/client";
+import { adminFetch } from "@nkps/shared/lib/admin-api";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { TableSkeleton } from "@/components/admin/TableSkeleton";
 import {
   Table,
   TableBody,
@@ -33,7 +35,7 @@ import {
 } from "@nkps/shared/components/ui/data-table";
 import { TableExportButton } from "@nkps/shared/components/ui/table-export-button";
 import { toast } from "sonner";
-import { Loader2, Info, ShieldCheck, TriangleAlert, Users } from "lucide-react";
+import { ArrowLeft, Info, ShieldCheck, TriangleAlert, Users } from "lucide-react";
 import {
   accidentalClashes,
   sharedBookings,
@@ -62,18 +64,15 @@ export default function TimetableClashesPage() {
 
   useEffect(() => {
     const fetchData = async () => {
-      const supabase = createClient();
-      const { data, error } = await supabase
-        .from("timetable_teacher_clashes")
-        .select("*")
-        .order("day_of_week")
-        .order("a_start");
-      if (error) {
+      // Server-side: the view is not granted to browser sessions.
+      const res = await adminFetch("/api/timetable/clashes");
+      if (!res.ok) {
         toast.error("Failed to load the clash report");
         setLoading(false);
         return;
       }
-      setRows((data ?? []) as ClashViewRow[]);
+      const body = (await res.json()) as { clashes?: ClashViewRow[] };
+      setRows(body.clashes ?? []);
       setLoading(false);
     };
     fetchData();
@@ -134,6 +133,9 @@ export default function TimetableClashesPage() {
   return (
     <div>
       <div className="mb-6">
+        <Link href="/timetable/setup" className="inline-flex items-center text-xs text-gray-500 hover:text-navy-900 dark:hover:text-white mb-1">
+          <ArrowLeft className="h-3.5 w-3.5 mr-1" /> Setup &amp; Checks
+        </Link>
         <h1 className="font-heading text-2xl font-bold text-navy-900 dark:text-white">
           Clash Check
         </h1>
@@ -196,11 +198,8 @@ export default function TimetableClashesPage() {
       </div>
 
       <div className="erp-table-container p-4 sm:p-6">
-        {loading ? (
-          <div className="flex justify-center py-12">
-            <Loader2 className="h-6 w-6 animate-spin text-gray-400 dark:text-gray-500" />
-          </div>
-        ) : view === "problems" ? (
+        <SkeletonHandoff loading={loading} skeleton={<TableSkeleton toolbar columns={4} />}>
+        {() => view === "problems" ? (
           problems.length === 0 ? (
             // The healthy state, and the message the screen mostly exists to
             // deliver.
@@ -337,6 +336,7 @@ export default function TimetableClashesPage() {
             </Table>
           </>
         )}
+        </SkeletonHandoff>
       </div>
     </div>
   );

@@ -9,8 +9,7 @@ import {
   Plus,
   Trash2,
   Loader2,
-  Search,
-  Pencil,
+    Pencil,
   ExternalLink,
   Eye,
   EyeOff,
@@ -18,13 +17,15 @@ import {
 } from "lucide-react";
 import { adminFetch, adminDelete, adminPatch } from "@nkps/shared/lib/admin-api";
 import { uploadToStorage } from "@nkps/shared/lib/supabase/upload";
-import { slugify } from "@nkps/shared/lib/articles";
+import { slugify } from "@nkps/shared/lib/slugify";
 import { SITE_URL } from "@nkps/shared/lib/seo";
 import { Button } from "@nkps/shared/components/ui/button";
 import { Input } from "@nkps/shared/components/ui/input";
 import { Label } from "@nkps/shared/components/ui/label";
 import { Badge } from "@nkps/shared/components/ui/badge";
-import { Checkbox } from "@nkps/shared/components/ui/checkbox";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { Switch } from "@nkps/shared/components/ui/switch";
 import {
   Dialog,
   DialogContent,
@@ -52,6 +53,7 @@ import { FileDropZone } from "@nkps/shared/components/FileDropZone";
 import { ImageCropper } from "@nkps/shared/components/ImageCropper";
 import { toast } from "sonner";
 import type { Article } from "@nkps/shared/types";
+import { SearchInput } from "@nkps/shared/components/ui/search-input";
 
 interface ArticleForm {
   title: string;
@@ -84,6 +86,32 @@ function formatDate(iso: string | null): string {
     month: "short",
     year: "numeric",
   });
+}
+
+function ArticlesSkeleton() {
+  return (
+    <div className="animate-pulse overflow-hidden rounded-2xl border border-gray-200 bg-white dark:border-border dark:bg-card">
+      <div className="mb-3 flex justify-end">
+        <div className="h-8 w-24 rounded-lg bg-gray-200 dark:bg-muted" />
+      </div>
+      <div className="h-10 border-b border-gray-100 bg-gray-50/60 dark:border-border dark:bg-muted/50" />
+      {[1, 2, 3, 4].map((i) => (
+        <div
+          key={i}
+          className="flex items-center gap-6 border-b border-gray-100 px-4 py-3 last:border-0 dark:border-border"
+        >
+          <div className="h-14 w-14 shrink-0 rounded-lg bg-gray-200 dark:bg-muted" />
+          <div className="min-w-0 flex-1 space-y-2">
+            <div className="h-4 w-2/3 rounded bg-gray-200 dark:bg-muted" />
+            <div className="h-3 w-1/3 rounded bg-gray-200 dark:bg-muted" />
+          </div>
+          <div className="hidden h-5 w-20 rounded-full bg-gray-200 sm:block dark:bg-muted" />
+          <div className="hidden h-4 w-24 rounded bg-gray-200 sm:block dark:bg-muted" />
+          <div className="h-6 w-24 shrink-0 rounded bg-gray-200 dark:bg-muted" />
+        </div>
+      ))}
+    </div>
+  );
 }
 
 export default function AdminArticlesPage() {
@@ -259,7 +287,12 @@ export default function AdminArticlesPage() {
   };
 
   const handleDelete = async (article: Article) => {
-    if (!confirm(`Delete "${article.title}"? This cannot be undone.`)) return;
+    const ok = await confirmAction({
+      title: `Delete "${article.title}"?`,
+      description: "This cannot be undone.",
+      confirmLabel: "Delete article",
+    });
+    if (!ok) return;
     try {
       const res = await adminDelete("/api/articles", { id: article.id });
       if (!res.ok) {
@@ -342,16 +375,7 @@ export default function AdminArticlesPage() {
         </Button>
       </div>
 
-      <div className="flex items-center gap-3 mb-4">
-        <div className="relative flex-1 max-w-md">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" />
-          <Input
-            placeholder="Search by title, slug, or excerpt..."
-            className="pl-9"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-          />
-        </div>
+      <div className="flex flex-col sm:flex-row sm:items-center gap-3 mb-4">
         <Link
           href="/articles"
           target="_blank"
@@ -360,15 +384,17 @@ export default function AdminArticlesPage() {
           View public index
           <ExternalLink className="h-3 w-3" />
         </Link>
+        <SearchInput
+          className="sm:ml-auto"
+          placeholder="Search articles…"
+          hint="Search by title, slug, or excerpt…"
+          value={searchQuery}
+          onValueChange={setSearchQuery}
+        />
       </div>
 
-      {loading ? (
-        <div className="space-y-3">
-          {[1, 2, 3].map((i) => (
-            <div key={i} className="bg-white dark:bg-card rounded-xl border border-gray-200 dark:border-border animate-pulse h-20" />
-          ))}
-        </div>
-      ) : filtered.length === 0 ? (
+      <SkeletonHandoff loading={loading} skeleton={<ArticlesSkeleton />}>
+      {filtered.length === 0 ? (
         <div className="text-center py-20 bg-white dark:bg-card rounded-2xl border border-gray-200 dark:border-border">
           <FileText className="h-10 w-10 text-gray-300 mx-auto" />
           <p className="text-lg text-gray-700 dark:text-gray-300 mt-3">
@@ -505,6 +531,7 @@ export default function AdminArticlesPage() {
           </Table>
         </div>
       )}
+      </SkeletonHandoff>
 
       {/* Create/Edit Dialog */}
       <Dialog open={dialogOpen} onOpenChange={(open) => { if (!open) { setDialogOpen(false); resetForm(); } else { setDialogOpen(true); } }}>
@@ -663,12 +690,13 @@ export default function AdminArticlesPage() {
             </div>
 
             {/* Publish */}
-            <div className="flex items-center gap-2 pt-2 border-t">
-              <Checkbox
+            <div className="flex items-center gap-3 pt-3 border-t">
+              <Switch
+                id="article-published"
                 checked={form.is_published}
-                onCheckedChange={(checked) => setForm({ ...form, is_published: Boolean(checked) })}
+                onCheckedChange={(checked) => setForm({ ...form, is_published: checked })}
               />
-              <Label className="text-sm font-medium cursor-pointer" onClick={() => setForm({ ...form, is_published: !form.is_published })}>
+              <Label htmlFor="article-published" className="text-sm font-medium cursor-pointer">
                 Publish now (visible on the public site)
               </Label>
             </div>

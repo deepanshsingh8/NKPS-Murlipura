@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { Card, CardContent } from "@nkps/shared/components/ui/card";
-import { Button } from "@nkps/shared/components/ui/button";
 import { Badge } from "@nkps/shared/components/ui/badge";
 import {
   Select,
@@ -12,8 +11,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@nkps/shared/components/ui/select";
-import { Download, Loader2, IdCard, CalendarClock, Users, AlertTriangle } from "lucide-react";
+import { Download, IdCard, CalendarClock, Users, AlertTriangle } from "lucide-react";
 import { toast } from "sonner";
+import { saveResponse } from "@nkps/shared/lib/table-export";
+import { PageHandoff } from "@/components/portal/PageHandoff";
+import { AdmitCardsBodySkeleton, AdmitCardsSkeleton } from "@/components/portal/skeletons";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
 
 interface ChildOption {
   student_id: string;
@@ -29,21 +33,6 @@ interface ExamRow {
   schedule_count: number;
   earliest_date: string | null;
   latest_date: string | null;
-}
-
-async function downloadFromResponse(res: Response, fallbackName: string) {
-  const disposition = res.headers.get("Content-Disposition");
-  const match = disposition?.match(/filename="([^"]+)"/);
-  const filename = match?.[1] ?? fallbackName;
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
 }
 
 function fmtDate(iso: string | null): string {
@@ -242,27 +231,20 @@ export default function ParentAdmitCardsPage() {
       const res = await fetch(
         `/api/admit-cards/pdf?student_id=${selectedChild}&exam_type_id=${examTypeId}`
       );
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        toast.error(body.message ?? body.error ?? "Failed to download admit card");
-        return;
-      }
-      await downloadFromResponse(
+      const failure = await saveResponse(
         res,
-        `admit-card-${examName.replace(/\W+/g, "_")}.pdf`
+        `admit-card-${examName.replace(/\W+/g, "_")}.pdf`,
+        "Couldn't generate the admit card"
       );
+      if (failure) toast.error(failure);
+    } catch {
+      toast.error("Couldn't download the admit card. Check your connection and try again.");
     } finally {
       setDownloading(null);
     }
   };
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-6 w-6 animate-spin" />
-      </div>
-    );
-  }
+  if (loading) return <PageHandoff loading skeleton={<AdmitCardsSkeleton />} />;
 
   if (children.length === 0) {
     return (
@@ -280,7 +262,7 @@ export default function ParentAdmitCardsPage() {
     );
   }
 
-  return (
+  const content = (
     <div className="space-y-6">
       <div className="flex items-start justify-between flex-wrap gap-3">
         <div>
@@ -346,70 +328,66 @@ export default function ParentAdmitCardsPage() {
             </p>
           </CardContent>
         </Card>
-      ) : loadingExams ? (
-        <div className="flex items-center justify-center h-24">
-          <Loader2 className="h-5 w-5 animate-spin" />
-        </div>
-      ) : exams.length === 0 ? (
-        <Card className="bg-white dark:bg-card rounded-2xl">
-          <CardContent className="py-12 text-center text-gray-400 dark:text-gray-500">
-            <CalendarClock className="h-10 w-10 mx-auto mb-3 opacity-50" />
-            <p className="text-sm">No upcoming exams with a schedule.</p>
-            <p className="text-xs text-gray-300 dark:text-gray-500 mt-1">
-              Admit cards appear here once the school publishes the schedule.
-            </p>
-          </CardContent>
-        </Card>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {exams.map((e) => (
-            <Card key={e.id} className="bg-white dark:bg-card rounded-2xl">
-              <CardContent className="pt-6 space-y-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    {e.upper_header && (
-                      <Badge
-                        variant="outline"
-                        className="mb-2 text-[10px] tracking-wide"
-                      >
-                        {e.upper_header}
-                      </Badge>
-                    )}
-                    <h3 className="font-heading text-base font-semibold text-navy-900 dark:text-white truncate">
-                      {e.name}
-                    </h3>
-                    <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-                      {e.schedule_count} paper
-                      {e.schedule_count === 1 ? "" : "s"} ·{" "}
-                      {e.earliest_date === e.latest_date
-                        ? fmtDate(e.earliest_date)
-                        : `${fmtDate(e.earliest_date)} – ${fmtDate(e.latest_date)}`}
-                    </p>
-                  </div>
-                  <IdCard className="h-5 w-5 text-gray-300 dark:text-gray-600 shrink-0" />
-                </div>
-                <Button
-                  onClick={() => download(e.id, e.name)}
-                  disabled={downloading === e.id || Boolean(dues?.hasOutstanding)}
-                  className="w-full bg-navy-900 text-white hover:bg-navy-900/90"
-                  size="sm"
-                >
-                  {downloading === e.id ? (
-                    <Loader2 className="h-4 w-4 animate-spin mr-2" />
-                  ) : (
-                    <Download className="h-4 w-4 mr-2" />
-                  )}
-                  {dues?.hasOutstanding
-                    ? "Locked — dues pending"
-                    : downloading === e.id
-                      ? "Preparing…"
-                      : "Download Admit Card"}
-                </Button>
+        <SkeletonHandoff loading={loadingExams} skeleton={<AdmitCardsBodySkeleton />}>
+          {exams.length === 0 ? (
+            <Card className="bg-white dark:bg-card rounded-2xl">
+              <CardContent className="py-12 text-center text-gray-400 dark:text-gray-500">
+                <CalendarClock className="h-10 w-10 mx-auto mb-3 opacity-50" />
+                <p className="text-sm">No upcoming exams with a schedule.</p>
+                <p className="text-xs text-gray-300 dark:text-gray-500 mt-1">
+                  Admit cards appear here once the school publishes the schedule.
+                </p>
               </CardContent>
             </Card>
-          ))}
-        </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {exams.map((e) => (
+                <Card key={e.id} className="bg-white dark:bg-card rounded-2xl">
+                  <CardContent className="pt-6 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        {e.upper_header && (
+                          <Badge
+                            variant="outline"
+                            className="mb-2 text-[10px] tracking-wide"
+                          >
+                            {e.upper_header}
+                          </Badge>
+                        )}
+                        <h3 className="font-heading text-base font-semibold text-navy-900 dark:text-white truncate">
+                          {e.name}
+                        </h3>
+                        <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                          {e.schedule_count} paper
+                          {e.schedule_count === 1 ? "" : "s"} ·{" "}
+                          {e.earliest_date === e.latest_date
+                            ? fmtDate(e.earliest_date)
+                            : `${fmtDate(e.earliest_date)} – ${fmtDate(e.latest_date)}`}
+                        </p>
+                      </div>
+                      <IdCard className="h-5 w-5 text-gray-300 dark:text-gray-600 shrink-0" />
+                    </div>
+                    <ProgressButton
+                      onClick={() => download(e.id, e.name)}
+                      pending={downloading === e.id}
+                      pendingLabel="Preparing…"
+                      disabled={Boolean(dues?.hasOutstanding)}
+                      className="w-full bg-navy-900 text-white hover:bg-navy-900/90"
+                      size="sm"
+                    >
+                      <Download className="h-4 w-4 mr-2" />
+                      {dues?.hasOutstanding ? "Locked — dues pending" : "Download Admit Card"}
+                    </ProgressButton>
+                  </CardContent>
+                </Card>
+              ))}
+            </div>
+          )}
+        </SkeletonHandoff>
       )}
     </div>
   );
+
+  return <PageHandoff skeleton={<AdmitCardsSkeleton />}>{content}</PageHandoff>;
 }

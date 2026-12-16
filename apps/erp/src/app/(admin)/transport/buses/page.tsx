@@ -3,6 +3,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { Button } from "@nkps/shared/components/ui/button";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { Switch } from "@nkps/shared/components/ui/switch";
+import { TableSkeleton } from "@/components/admin/TableSkeleton";
 import { Input } from "@nkps/shared/components/ui/input";
 import { Label } from "@nkps/shared/components/ui/label";
 import { Checkbox } from "@nkps/shared/components/ui/checkbox";
@@ -36,10 +40,11 @@ import {
 } from "@nkps/shared/components/ui/data-table";
 import { TableExportButton } from "@nkps/shared/components/ui/table-export-button";
 import { toast } from "sonner";
-import { Plus, Trash2, Pencil, Loader2, Bus as BusIcon, Route, Search } from "lucide-react";
+import { Plus, Trash2, Pencil, Loader2, Bus as BusIcon, Route, Search, MessageSquare } from "lucide-react";
 import { adminApi, adminFetch } from "@nkps/shared/lib/admin-api";
 import { cn } from "@nkps/shared/lib/utils";
 import type { Bus, BusStop, BusRouteStop, StaffMember } from "@nkps/shared/types";
+import { BusNoticeDialog, type BusNoticeTarget } from "@/components/messaging/BusNoticeDialog";
 
 interface BusWithRelations extends Bus {
   driver_name?: string;
@@ -112,6 +117,8 @@ export default function AdminBusesPage() {
 
   // View-stops dialog (read-only list of a bus's served stops)
   const [stopsBus, setStopsBus] = useState<BusWithRelations | null>(null);
+  // The bus whose families are being messaged; null closes the dialog.
+  const [noticeBus, setNoticeBus] = useState<BusNoticeTarget | null>(null);
 
   // Manage-route dialog
   const [routeDialogOpen, setRouteDialogOpen] = useState(false);
@@ -345,7 +352,13 @@ export default function AdminBusesPage() {
   };
 
   const handleDelete = async (id: string) => {
-    if (!confirm("Delete this bus? Its route (assigned stops) will also be removed."))
+    if (
+      !(await confirmAction({
+        title: "Delete this bus?",
+        description: "Its route (assigned stops) will also be removed.",
+        confirmLabel: "Delete bus",
+      }))
+    )
       return;
 
     const result = await adminApi({
@@ -455,11 +468,8 @@ export default function AdminBusesPage() {
       </div>
 
       <div className="erp-table-container p-4 sm:p-6">
-        {loading ? (
-          <div className="flex justify-center py-12">
-            <Loader2 className="h-6 w-6 animate-spin text-gray-400 dark:text-gray-500" />
-          </div>
-        ) : buses.length === 0 ? (
+        <SkeletonHandoff loading={loading} skeleton={<TableSkeleton toolbar columns={9} />}>
+        {() => buses.length === 0 ? (
           <p className="text-center py-12 text-gray-500 dark:text-gray-400">
             No buses found. Add one to get started.
           </p>
@@ -549,6 +559,16 @@ export default function AdminBusesPage() {
                       <Button
                         variant="ghost"
                         size="icon-sm"
+                        onClick={() => setNoticeBus({ id: bus.id, bus_number: bus.bus_number })}
+                        title="Message parents on this bus"
+                        aria-label="Message parents on this bus"
+                        className="text-green-600 dark:text-green-400 hover:text-green-700 hover:bg-green-50 dark:hover:bg-green-950/30"
+                      >
+                        <MessageSquare className="h-4 w-4" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
                         onClick={() => openRouteDialog(bus)}
                         title="Manage Route"
                         aria-label="Manage route"
@@ -582,7 +602,15 @@ export default function AdminBusesPage() {
           </Table>
           </>
         )}
+        </SkeletonHandoff>
       </div>
+
+      <BusNoticeDialog
+        bus={noticeBus}
+        onOpenChange={(open) => {
+          if (!open) setNoticeBus(null);
+        }}
+      />
 
       {/* Add / Edit Bus Dialog */}
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
@@ -672,10 +700,7 @@ export default function AdminBusesPage() {
             </div>
 
             <label className="flex items-center gap-2 cursor-pointer select-none">
-              <Checkbox
-                checked={isActive}
-                onCheckedChange={(v) => setIsActive(v === true)}
-              />
+              <Switch checked={isActive} onCheckedChange={setIsActive} />
               <span className="text-sm text-gray-700 dark:text-gray-300">Active</span>
             </label>
 

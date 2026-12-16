@@ -4,10 +4,11 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { adminApi } from "@nkps/shared/lib/admin-api";
 import { Button } from "@nkps/shared/components/ui/button";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { Switch } from "@nkps/shared/components/ui/switch";
 import { Input } from "@nkps/shared/components/ui/input";
 import { Label } from "@nkps/shared/components/ui/label";
 import { Badge } from "@nkps/shared/components/ui/badge";
-import { Checkbox } from "@nkps/shared/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -137,11 +138,14 @@ export default function HousesPage() {
     // every enrollment that held it. Say so — deactivating is almost always
     // what the user actually wants.
     if (
-      !confirm(
-        `Delete “${house.name}”?\n\nEvery student currently assigned to this ` +
+      !(await confirmAction({
+        title: `Delete “${house.name}”?`,
+        description:
+          `Every student currently assigned to this ` +
           `house will have their house cleared, in every session. ` +
-          `Deactivating it instead keeps the history intact.`
-      )
+          `Deactivating it instead keeps the history intact.`,
+        confirmLabel: "Delete house",
+      }))
     ) {
       return;
     }
@@ -302,11 +306,9 @@ export default function HousesPage() {
             </div>
             <div className="flex items-end pb-2">
               <label className="flex cursor-pointer items-center gap-2 text-sm">
-                <Checkbox
+                <Switch
                   checked={form.is_active}
-                  onCheckedChange={(v) =>
-                    setForm({ ...form, is_active: v === true })
-                  }
+                  onCheckedChange={(v) => setForm({ ...form, is_active: v })}
                 />
                 Active
               </label>

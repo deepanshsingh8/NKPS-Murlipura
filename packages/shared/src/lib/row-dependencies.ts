@@ -171,6 +171,45 @@ export const ROW_DEPENDENCIES: Record<string, DependencySpec[]> = {
       severity: "blocking",
     },
   ],
+  exam_types: [
+    // Blocking — marks and everything printed from them. results and
+    // non-scholastic grades are ON DELETE CASCADE, so without this one click
+    // on an exam erased every mark entered for it.
+    { table: "results", column: "exam_type_id", label: "exam result", severity: "blocking" },
+    {
+      table: "non_scholastic_assessments",
+      column: "exam_type_id",
+      label: "co-scholastic grade",
+      severity: "blocking",
+    },
+    {
+      table: "marksheet_publications",
+      column: "exam_type_id",
+      label: "finalized marksheet",
+      severity: "blocking",
+    },
+    {
+      table: "supplementary_attempts",
+      column: "parent_exam_type_id",
+      label: "retest record",
+      severity: "blocking",
+    },
+    {
+      table: "student_remarks",
+      column: "exam_type_id",
+      label: "student remark",
+      severity: "blocking",
+    },
+    // ON DELETE SET NULL: the rows would stay behind belonging to no exam.
+    { table: "exam_schedules", column: "exam_type_id", label: "datesheet row", severity: "blocking" },
+    // Cascade — setup that only means something for this exam.
+    {
+      table: "class_exam_configs",
+      column: "exam_type_id",
+      label: "class weightage row",
+      severity: "cascade",
+    },
+  ],
   academic_years: [
     // Blocking — a year is the spine of every record filed under it.
     { table: "classes", column: "academic_year_id", label: "class", severity: "blocking" },

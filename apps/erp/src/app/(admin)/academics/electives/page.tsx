@@ -18,6 +18,8 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "@nkps/shared/components/ui/button";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { GlideIndicator } from "@nkps/shared/components/ui/glide-indicator";
 import { Checkbox } from "@nkps/shared/components/ui/checkbox";
 import { Label } from "@nkps/shared/components/ui/label";
 import {
@@ -471,13 +473,22 @@ export default function ElectivesPage() {
 
     const takerNote =
       takers > 0
-        ? `\n\n${takers} class ${classTab} student${takers === 1 ? "" : "s"} currently hold${takers === 1 ? "s" : ""} this pick. Their selection stays until you change it, but it will show as no longer offered.`
+        ? `${takers} class ${classTab} student${takers === 1 ? "" : "s"} currently hold${takers === 1 ? "s" : ""} this pick. Their selection stays until you change it, but it will show as no longer offered.`
         : "";
-    const message =
-      remaining.length > 0
-        ? `Remove ${name} from the class ${classTab} list? It stays available to ${remaining.join(" & ")}.${takerNote}`
-        : `Remove ${name} from Elective ${option.slot} entirely?${takerNote}`;
-    if (!confirm(message)) return;
+    const stays =
+      remaining.length > 0 ? `It stays available to ${remaining.join(" & ")}.` : "";
+    if (
+      !(await confirmAction({
+        title:
+          remaining.length > 0
+            ? `Remove ${name} from the class ${classTab} list?`
+            : `Remove ${name} from Elective ${option.slot} entirely?`,
+        description: [stays, takerNote].filter(Boolean).join("\n\n"),
+        confirmLabel: "Remove option",
+        hold: false,
+      }))
+    )
+      return;
 
     const res = await adminFetch("/api/electives/options", {
       method: "PATCH",
@@ -563,12 +574,16 @@ export default function ElectivesPage() {
     }).length;
 
     const warning = overwriting
-      ? `\n\n${overwriting} of them already ${overwriting === 1 ? "has" : "have"} a different subject in Elective ${slot} — that pick will be replaced.`
+      ? `${overwriting} of them already ${overwriting === 1 ? "has" : "have"} a different subject in Elective ${slot} — that pick will be replaced.`
       : "";
     if (
-      !confirm(
-        `Set Elective ${slot} to ${subject?.subjects?.name ?? "this subject"} for ${ids.length} class ${classTab} student${ids.length === 1 ? "" : "s"}?${warning}`
-      )
+      !(await confirmAction({
+        title: `Set Elective ${slot} to ${subject?.subjects?.name ?? "this subject"} for ${ids.length} class ${classTab} student${ids.length === 1 ? "" : "s"}?`,
+        description: warning,
+        confirmLabel: overwriting ? "Replace and set" : "Set elective",
+        // Only a replaced pick is lost; filling empty slots can be undone.
+        hold: overwriting > 0,
+      }))
     )
       return;
 
@@ -650,19 +665,24 @@ export default function ElectivesPage() {
         <div
           role="group"
           aria-label="Show electives for class"
-          className="flex items-center gap-1 rounded-xl bg-gray-100 p-1 dark:bg-muted"
+          className="relative isolate flex items-center gap-1 rounded-xl bg-gray-100 p-1 dark:bg-muted"
         >
+          <GlideIndicator
+            activeKey={classTab}
+            className="rounded-lg bg-white shadow-sm dark:bg-card"
+          />
           {ELECTIVE_CLASSES.map((cls) => (
             <button
               key={cls}
               type="button"
+              data-glide-active={classTab === cls || undefined}
               aria-pressed={classTab === cls}
               onClick={() => switchClass(cls)}
               className={cn(
                 "cursor-pointer rounded-lg px-4 py-2 text-sm font-medium transition-colors duration-200",
                 "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-navy-900 dark:focus-visible:ring-white",
                 classTab === cls
-                  ? "bg-white text-navy-900 shadow-sm dark:bg-card dark:text-white"
+                  ? "text-navy-900 dark:text-white"
                   : "text-gray-500 hover:text-navy-900 dark:text-gray-400 dark:hover:text-white"
               )}
             >

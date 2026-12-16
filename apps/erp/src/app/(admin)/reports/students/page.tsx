@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { adminFetch } from "@nkps/shared/lib/admin-api";
 import { Button } from "@nkps/shared/components/ui/button";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
 import { Input } from "@nkps/shared/components/ui/input";
 import { Label } from "@nkps/shared/components/ui/label";
 import { Badge } from "@nkps/shared/components/ui/badge";
@@ -316,7 +318,13 @@ export default function StudentReportPage() {
   const deletePreset = useCallback(async () => {
     const preset = presets.find((p) => p.id === activePresetId);
     if (!preset) return;
-    if (!confirm(`Delete the preset “${preset.name}”?`)) return;
+    if (
+      !(await confirmAction({
+        title: `Delete the preset “${preset.name}”?`,
+        confirmLabel: "Delete preset",
+      }))
+    )
+      return;
     try {
       const res = await adminFetch(
         `/api/reports/presets?id=${encodeURIComponent(preset.id)}`,
@@ -525,32 +533,30 @@ export default function StudentReportPage() {
             )}
             Preview
           </Button>
-          <Button
+          <ProgressButton
             variant="outline"
+            pending={exporting === "csv"}
+            pendingLabel="Building CSV…"
             onClick={() => exportReport("csv")}
             disabled={!!exporting || loadingMasters}
           >
-            {exporting === "csv" ? (
-              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-            ) : (
-              <Download className="mr-2 h-4 w-4" />
-            )}
+            <Download className="mr-2 h-4 w-4" />
             CSV
-          </Button>
-          <Button
+          </ProgressButton>
+          <ProgressButton
             variant="outline"
+            pending={exporting === "xlsx"}
+            pendingLabel="Building Excel…"
             onClick={() => exportReport("xlsx")}
             disabled={!!exporting || loadingMasters}
           >
-            {exporting === "xlsx" ? (
-              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-            ) : (
-              <FileSpreadsheet className="mr-2 h-4 w-4" />
-            )}
+            <FileSpreadsheet className="mr-2 h-4 w-4" />
             Excel
-          </Button>
-          <Button
+          </ProgressButton>
+          <ProgressButton
             variant="outline"
+            pending={exporting === "pdf"}
+            pendingLabel="Building PDF…"
             onClick={() => exportReport("pdf")}
             disabled={!!exporting || loadingMasters || tooWideToPrint}
             title={
@@ -559,13 +565,9 @@ export default function StudentReportPage() {
                 : undefined
             }
           >
-            {exporting === "pdf" ? (
-              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-            ) : (
-              <FileText className="mr-2 h-4 w-4" />
-            )}
+            <FileText className="mr-2 h-4 w-4" />
             PDF
-          </Button>
+          </ProgressButton>
         </div>
       </div>
 

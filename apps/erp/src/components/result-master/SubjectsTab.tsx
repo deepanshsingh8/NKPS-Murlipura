@@ -21,6 +21,7 @@ import {
 } from "@nkps/shared/components/ui/select";
 import { AlertTriangle, Loader2 } from "lucide-react";
 import { toast } from "sonner";
+import { useUnsavedChanges } from "@/components/exams/ExamScope";
 import type {
   ResultMaster,
   ResultMasterSubject,
@@ -52,6 +53,8 @@ export function SubjectsTab({
   const [loadingSubjects, setLoadingSubjects] = useState(true);
   const [form, setForm] = useState<SubjectRow[]>([]);
   const [saving, setSaving] = useState(false);
+  const [edited, setEdited] = useState(false);
+  useUnsavedChanges(edited);
 
   // Load class-scoped subjects via Supabase (authenticated-read RLS). Mirrors
   // the pattern in src/app/erp/exams/timetable/page.tsx.
@@ -105,6 +108,7 @@ export function SubjectsTab({
       return a.subject_name.localeCompare(b.subject_name);
     });
     setForm(merged);
+    setEdited(false);
   }, [classSubjects, rows]);
 
   const unit = master.pass_mark_mode === "percentage" ? "%" : "marks";
@@ -113,6 +117,7 @@ export function SubjectsTab({
   }`;
 
   const updateRow = (subject_id: string, patch: Partial<SubjectRow>) => {
+    setEdited(true);
     setForm((prev) =>
       prev.map((r) =>
         r.subject_id === subject_id ? { ...r, ...patch } : r

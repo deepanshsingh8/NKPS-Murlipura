@@ -5,10 +5,46 @@ import { useParams, useRouter } from "next/navigation";
 import { adminFetch } from "@nkps/shared/lib/admin-api";
 import { Button } from "@nkps/shared/components/ui/button";
 import { Badge } from "@nkps/shared/components/ui/badge";
-import { ArrowLeft, Loader2, GraduationCap } from "lucide-react";
+import { Card, CardContent } from "@nkps/shared/components/ui/card";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { ArrowLeft, GraduationCap } from "lucide-react";
 import { toast } from "sonner";
 import { AcademicHistoryTimeline } from "../_components/AcademicHistoryTimeline";
 import type { StudentHistory } from "@/lib/student-history";
+
+const BAR = "animate-pulse rounded bg-gray-200 dark:bg-muted";
+
+function StudentRecordSkeleton() {
+  return (
+    <div className="space-y-5">
+      <div className="flex items-start gap-3">
+        <div className={`${BAR} h-9 w-9 sm:h-7`} />
+        <div>
+          <div className={`${BAR} h-8 w-56`} />
+          <div className={`${BAR} mt-1 h-4 w-72 max-w-full`} />
+        </div>
+      </div>
+      <div className="space-y-4">
+        {[0, 1].map((i) => (
+          <Card key={i}>
+            <CardContent className="space-y-4 p-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className={`${BAR} h-7 w-32`} />
+                <div className={`${BAR} h-4 w-28`} />
+              </div>
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                {[0, 1, 2, 3].map((s) => (
+                  <div key={s} className={`${BAR} h-20`} />
+                ))}
+              </div>
+              <div className={`${BAR} h-32`} />
+            </CardContent>
+          </Card>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 /**
  * Full student record: profile header plus the per-session academic history.
@@ -51,64 +87,64 @@ export default function StudentDetailPage() {
     load();
   }, [load]);
 
-  if (loading) {
+  const renderRecord = () => {
+    if (!history?.student) {
+      return (
+        <div className="text-center py-20">
+          <p className="text-gray-500 dark:text-gray-400 mb-4">
+            Student not found.
+          </p>
+          <Button variant="outline" onClick={() => router.push("/people/students")}>
+            Back to students
+          </Button>
+        </div>
+      );
+    }
+
+    const s = history.student;
+
     return (
-      <div className="flex justify-center py-20">
-        <Loader2 className="h-6 w-6 animate-spin text-gray-400 dark:text-gray-500" />
+      <div className="space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => router.push("/people/students")}
+              aria-label="Back to students"
+            >
+              <ArrowLeft className="h-4 w-4" />
+            </Button>
+            <div>
+              <div className="flex items-center gap-2">
+                <h1 className="font-heading text-2xl">{s.full_name}</h1>
+                {s.is_alumni && (
+                  <Badge variant="secondary">
+                    <GraduationCap className="h-3 w-3 mr-1" />
+                    Alumni{s.alumni_passing_year ? ` · ${s.alumni_passing_year}` : ""}
+                  </Badge>
+                )}
+              </div>
+              <p className="text-sm text-gray-500 dark:text-gray-400">
+                Admission No: {s.admission_no}
+                {s.father_name ? ` · Father: ${s.father_name}` : ""}
+              </p>
+            </div>
+          </div>
+          <p className="text-sm text-gray-500 dark:text-gray-400">
+            {history.years.length} session
+            {history.years.length === 1 ? "" : "s"} on record
+          </p>
+        </div>
+
+        <AcademicHistoryTimeline years={history.years} gaps={history.gaps} />
       </div>
     );
-  }
-
-  if (!history?.student) {
-    return (
-      <div className="text-center py-20">
-        <p className="text-gray-500 dark:text-gray-400 mb-4">
-          Student not found.
-        </p>
-        <Button variant="outline" onClick={() => router.push("/people/students")}>
-          Back to students
-        </Button>
-      </div>
-    );
-  }
-
-  const s = history.student;
+  };
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex items-start gap-3">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => router.push("/people/students")}
-            aria-label="Back to students"
-          >
-            <ArrowLeft className="h-4 w-4" />
-          </Button>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="font-heading text-2xl">{s.full_name}</h1>
-              {s.is_alumni && (
-                <Badge variant="secondary">
-                  <GraduationCap className="h-3 w-3 mr-1" />
-                  Alumni{s.alumni_passing_year ? ` · ${s.alumni_passing_year}` : ""}
-                </Badge>
-              )}
-            </div>
-            <p className="text-sm text-gray-500 dark:text-gray-400">
-              Admission No: {s.admission_no}
-              {s.father_name ? ` · Father: ${s.father_name}` : ""}
-            </p>
-          </div>
-        </div>
-        <p className="text-sm text-gray-500 dark:text-gray-400">
-          {history.years.length} session
-          {history.years.length === 1 ? "" : "s"} on record
-        </p>
-      </div>
-
-      <AcademicHistoryTimeline years={history.years} gaps={history.gaps} />
-    </div>
+    <SkeletonHandoff loading={loading} skeleton={<StudentRecordSkeleton />}>
+      {renderRecord}
+    </SkeletonHandoff>
   );
 }

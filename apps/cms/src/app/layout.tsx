@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { Inter, Playfair_Display } from "next/font/google";
 import { Toaster } from "@nkps/shared/components/ui/sonner";
+import { ConfirmActionHost } from "@nkps/shared/components/ui/confirm-action";
 import { PWARegister } from "@nkps/shared/components/pwa/PWARegister";
 import { InstallPrompt } from "@nkps/shared/components/pwa/InstallPrompt";
 import { iconUrl } from "@nkps/shared/lib/pwa-manifest";
@@ -9,6 +10,7 @@ import {
   ThemeProvider,
   THEME_INIT_SCRIPT,
 } from "@nkps/shared/components/providers/ThemeProvider";
+import { getNonce } from "@nkps/shared/lib/security/nonce";
 import "./globals.css";
 
 const inter = Inter({
@@ -37,6 +39,8 @@ export const metadata: Metadata = {
     title: "NKPS CMS",
   },
   icons: {
+    // See apps/erp/src/app/layout.tsx for why this is listed by hand.
+    icon: "/icon.png",
     // See apps/erp/src/app/layout.tsx for why this carries a version.
     apple: iconUrl("apple-touch-icon.png"),
   },
@@ -52,9 +56,13 @@ export const viewport: Viewport = {
   // the light colour mid-session; ThemeProvider owns the tag instead.
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{ children: React.ReactNode }>) {
+  // The proxy's per-request CSP nonce (no 'unsafe-inline' on script-src), so
+  // the theme script below is allowed to run. Reading it also makes every page
+  // render dynamically, which the nonce needs — see lib/security/nonce.ts.
+  const nonce = await getNonce();
   return (
     // See apps/erp/src/app/layout.tsx for why the inline script and the
     // suppressHydrationWarning are here.
@@ -64,11 +72,19 @@ export default function RootLayout({
       suppressHydrationWarning
     >
       <head>
-        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
+        {/* suppressHydrationWarning: browsers hide a nonce from the DOM once
+            the page has parsed (it reads back as ""), which React would
+            otherwise report as a server/client attribute mismatch. */}
+        <script
+          nonce={nonce}
+          suppressHydrationWarning
+          dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }}
+        />
       </head>
       <body className="min-h-screen antialiased">
         <ThemeProvider>
           <CmsShell>{children}</CmsShell>
+          <ConfirmActionHost />
           <PWARegister />
           <InstallPrompt appName="NKPS CMS" />
           <Toaster position="top-right" richColors />

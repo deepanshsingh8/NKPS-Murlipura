@@ -10,6 +10,7 @@ import {
   Bus,
   ShieldAlert,
 } from "lucide-react";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import { cn } from "@nkps/shared/lib/utils";
 import { todayISO } from "@nkps/shared/lib/date";
 
@@ -396,17 +397,24 @@ export function DashboardAnalytics({
   data: AnalyticsData | null;
   loading: boolean;
 }) {
-  if (loading) {
-    return (
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-        <SkeletonCard />
-        <SkeletonCard />
-        <SkeletonCard />
-        <SkeletonCard />
-      </div>
-    );
-  }
+  return (
+    <SkeletonHandoff
+      loading={loading}
+      skeleton={
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+          <SkeletonCard />
+          <SkeletonCard />
+          <SkeletonCard />
+          <SkeletonCard />
+        </div>
+      }
+    >
+      <AnalyticsCards data={data} />
+    </SkeletonHandoff>
+  );
+}
 
+function AnalyticsCards({ data }: { data: AnalyticsData | null }) {
   if (!data) return null;
 
   // Caller sees nothing? Render nothing — prevents an empty gray band.

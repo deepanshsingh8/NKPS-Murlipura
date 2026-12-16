@@ -1,11 +1,16 @@
 "use client";
 
-import { useEffect, useState, useCallback, useMemo, Suspense, Fragment } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef, Suspense, Fragment } from "react";
 import { useSearchParams } from "next/navigation";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { todayISO } from "@nkps/shared/lib/date";
 import { useUrlState } from "@nkps/shared/lib/hooks/use-url-state";
 import { Button } from "@nkps/shared/components/ui/button";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { GlideIndicator } from "@nkps/shared/components/ui/glide-indicator";
+import { HoldButton } from "@nkps/shared/components/ui/hold-button";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import { Input } from "@nkps/shared/components/ui/input";
 import { Label } from "@nkps/shared/components/ui/label";
 import { Checkbox } from "@nkps/shared/components/ui/checkbox";
@@ -37,6 +42,7 @@ import {
   type TableColumns,
 } from "@nkps/shared/components/ui/data-table";
 import { TableExportButton } from "@nkps/shared/components/ui/table-export-button";
+import { saveResponse } from "@nkps/shared/lib/table-export";
 import { AcademicSessionPicker } from "@nkps/shared/components/AcademicSessionPicker";
 import { useAcademicSession } from "@nkps/shared/lib/hooks/use-academic-session";
 import {
@@ -48,13 +54,24 @@ import {
 import { Card, CardContent } from "@nkps/shared/components/ui/card";
 import { toast } from "sonner";
 import Link from "next/link";
-import { Plus, Pencil, Trash2, Loader2, Search, CreditCard, Banknote, Download, ArrowLeft, ArrowRight, ChevronDown, ChevronRight } from "lucide-react";
+import { Plus, Pencil, Trash2, Loader2, Search, CreditCard, Banknote, Download, ArrowLeft, ArrowRight, ChevronDown, ChevronRight, MessageSquare } from "lucide-react";
+import { TableSkeleton } from "@/components/admin/TableSkeleton";
+import { FeeReminderDialog, type FeeReminderTarget } from "@/components/messaging/FeeReminderDialog";
 import { adminApi, adminFetch } from "@nkps/shared/lib/admin-api";
 import { cn, formatClassName } from "@nkps/shared/lib/utils";
 import { classSortIndex, CLASS_ORDER } from "@nkps/shared/lib/constants";
 import { FeeScheduleImportDialog } from "@/components/FeeScheduleImportDialog";
 import { StudentConcessionImportDialog } from "@/components/StudentConcessionImportDialog";
 import { useIsAdmin } from "@nkps/shared/hooks/useIsAdmin";
+import { isRefundRequest } from "@/lib/fee-change-requests";
+import { correctionLockReason } from "@/lib/payment-correction";
+import { loadSessionStopFees, loadTransportPeriods } from "@/lib/transport-history";
+import { fieldLabel, formatFieldValue } from "@/lib/change-request-display";
+import {
+  EMPTY_PAYMENT_DETAILS,
+  PaymentMethodFields,
+  type PaymentMethodDetails,
+} from "./PaymentMethodFields";
 import {
   resolveEffectiveFeeStructures,
   resolveEffectiveFeeLines,
@@ -65,8 +82,24 @@ import {
   annualizedAmount,
   settledAmount,
   feeLineLabel,
+  formatFeeMonth,
+  isDiscountPayment,
+  paymentDisplayAmount,
+  feeMonthSortKey,
+  sessionMonths,
+  sessionMonthOf,
+  transportMonthLedger,
+  allocateOldestFirst,
+  formatMonthSpan,
+  type CollectionAllocation,
+  computeInstalmentLedger,
+  type InstalmentLedger,
+  type InstalmentPosition,
+  type Quarter,
+  type TransportMonthStatus,
   type BillableEnrollment,
   type DuesBreakdown,
+  type HeadPosition,
   type StopFeeLookup,
 } from "@/lib/fees";
 import { FEE_HEADS } from "@nkps/shared/types";
@@ -77,6 +110,7 @@ import type {
   Stream,
   EffectiveFeeLine,
   TransportDirection,
+  TransportPeriod,
   FeeFrequency,
   FeeStudentType,
 } from "@nkps/shared/types";
@@ -85,6 +119,8 @@ import { DayBookImportDialog } from "@/components/DayBookImportDialog";
 import { ImportHistoryPanel } from "@/components/ImportHistoryPanel";
 import { FeeScheduleGrid } from "./FeeScheduleGrid";
 import { NativeSelect } from "@nkps/shared/components/ui/native-select";
+import { SearchInput } from "@nkps/shared/components/ui/search-input";
+import { ClassSelect } from "@/components/ClassSelect";
 
 // The class list is CLASS_ORDER from shared constants. It used to be
 // retyped in this file (and two others), which is three places for the
@@ -192,6 +228,24 @@ interface DuesRow {
   // then summed.
   late_fee: number;
   dues: number;
+  // Discounts recorded for the session — part of `paid`, shown on their own
+  // so the register can say how much of a student's "paid" was no money.
+  discount: number;
+  // Instalment-wise (computeInstalmentLedger): what is owed on each quarter's
+  // instalments today, and over the whole session; the bus fee apart. Their
+  // sum, less `credit`, is `dues` (plus late fee) to the paisa.
+  // The school fee and the bus fee, each on its own (computeDuesBreakdown).
+  // `school.due + transport.due + late_fee` is `dues`, always.
+  school: HeadPosition;
+  transport: HeadPosition;
+  // Still owed for the whole session, both heads, late fee included.
+  total_outstanding: number;
+  quarters_due: Record<Quarter, number>;
+  quarters_session: Record<Quarter, number>;
+  transport_due: number;
+  transport_session: number;
+  // Paid ahead on later instalments, or against no current instalment.
+  credit: number;
   // The enrollment's status. Always 'active' unless "Include students who
   // left" is on — in which case the register must say which rows are leavers,
   // or the office cannot tell an arrear it should chase from one it should not.
@@ -203,6 +257,94 @@ interface DuesRow {
 }
 
 export type FeesSection = "academic" | "payments" | "dues";
+
+/** A bus month's chip colour in Record Payment and on the transport card. */
+const TRANSPORT_MONTH_CLASS: Record<TransportMonthStatus["state"], string> = {
+  paid: "border-green-200 bg-green-50 text-green-700 dark:border-green-900/50 dark:bg-green-950/30 dark:text-green-400",
+  part: "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-300",
+  due: "border-red-200 bg-red-50 text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-400",
+  upcoming: "border-gray-200 bg-white text-gray-600 dark:border-border dark:bg-muted dark:text-gray-300",
+  off: "border-dashed border-gray-200 bg-transparent text-gray-400 dark:border-border dark:text-gray-500",
+  // Never rendered: a month the bus does not run (June) is left out of the
+  // strip and the picker altogether. Listed so the map stays total.
+  free: "hidden",
+};
+
+function TRANSPORT_MONTH_TITLE(tm: TransportMonthStatus): string {
+  const label = formatFeeMonth(tm.month) ?? tm.month;
+  switch (tm.state) {
+    case "paid":
+      return `${label}: paid`;
+    case "off":
+      return `${label}: not on the bus — nothing to pay`;
+    case "free":
+      return `${label}: the bus does not run — no fee`;
+    case "part":
+      return `${label}: ₹${tm.settled} paid, ₹${tm.remaining} still owed`;
+    case "due":
+      return `${label}: ₹${tm.remaining} due`;
+    default:
+      return `${label}: not yet due (₹${tm.remaining}) — can be paid in advance`;
+  }
+}
+
+/** "Apr 26" */
+function shortMonth(month: string): string {
+  const d = new Date(`${month}-01T00:00:00`);
+  if (Number.isNaN(d.getTime())) return month;
+  return d.toLocaleDateString("en-IN", { month: "short", year: "2-digit" });
+}
+
+/** What is waiting for review against one recorded payment. */
+type PendingPaymentRequest = "refund" | "correction" | "delete";
+
+const PENDING_REQUEST_LABEL: Record<PendingPaymentRequest, { label: string; title: string }> = {
+  refund: {
+    label: "Refund requested",
+    title: "A refund request for this payment is awaiting a super admin",
+  },
+  correction: {
+    label: "Correction requested",
+    title: "A correction to this payment is awaiting an admin at Fees → Change Requests",
+  },
+  delete: {
+    label: "Deletion requested",
+    title: "A request to delete this payment is awaiting an admin",
+  },
+};
+
+/** One correction to a recorded payment, as /api/fees/payments/corrections reports it. */
+interface PaymentCorrection {
+  at: string;
+  by: string | null;
+  reason: string | null;
+  changes: Array<{ field: string; before: unknown; after: unknown }>;
+}
+
+/** "18 Nov 2026 · Asha Verma: Payment method Cash → Cheque. Reason: …" */
+function describeCorrection(c: PaymentCorrection): string {
+  const when = new Date(c.at).toLocaleDateString("en-IN", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+  const what = c.changes
+    .map(
+      (ch) =>
+        `${fieldLabel(ch.field)} ${formatFieldValue(ch.field, ch.before, {})} → ${formatFieldValue(ch.field, ch.after, {})}`
+    )
+    .join("; ");
+  return `${when}${c.by ? ` · ${c.by}` : ""}: ${what}.${c.reason ? ` Reason: ${c.reason}` : ""}`;
+}
+
+const DETAIL_KEYS = [
+  "cheque_number",
+  "cheque_date",
+  "bank_name",
+  "payer_name",
+  "transaction_ref",
+  "payment_provider",
+] as const satisfies ReadonlyArray<keyof PaymentMethodDetails>;
 
 const inr = (n: number) =>
   new Intl.NumberFormat("en-IN", {
@@ -222,13 +364,27 @@ const inr = (n: number) =>
  */
 function StudentDuesSummary({
   dues,
+  ledger,
   loading,
   classId,
 }: {
   dues: DuesBreakdown;
+  /** The same money split by instalment; supplies Discount and the quarters. */
+  ledger: InstalmentLedger | null;
   loading: boolean;
   classId: string | null;
 }) {
+  const discount = ledger?.discount ?? 0;
+  // Unpaid instalments by quarter, academic and bus fee together. Shown only
+  // when something has fallen due, so a clear student reads "No dues" alone.
+  const dueQuarters = ledger
+    ? ([1, 2, 3, 4] as const)
+        .map((q) => ({
+          q,
+          amount: ledger.dueByQuarter.academic[q] + ledger.dueByQuarter.transport[q],
+        }))
+        .filter((x) => x.amount > 0.005)
+    : [];
   const owes = dues.dues > 0;
   return (
     <div
@@ -271,8 +427,11 @@ function StudentDuesSummary({
 
         <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
           <DuesFigure label="Annual Fee" value={inr(dues.expected)} muted />
-          <DuesFigure label="Due Till Date" value={inr(dues.billedToDate)} />
-          <DuesFigure label="Paid" value={inr(dues.paid)} />
+          <DuesFigure label="Fees To Be Paid Till Date" value={inr(dues.billedToDate)} />
+          {/* Paid is cash; a discount settles a due without money arriving,
+              so it is shown on its own. */}
+          <DuesFigure label="Paid" value={inr(dues.paid - discount)} />
+          {discount > 0 && <DuesFigure label="Discount" value={inr(discount)} />}
           {dues.lateFee > 0 && (
             <DuesFigure
               label="Late Fee"
@@ -283,6 +442,19 @@ function StudentDuesSummary({
         </div>
       </div>
 
+      {dueQuarters.length > 0 && ledger && (
+        <p className="mt-3 text-xs text-gray-700 dark:text-gray-300">
+          <span className="font-medium">Unpaid by quarter:</span>{" "}
+          {dueQuarters.map((x) => `Q${x.q} ${inr(x.amount)}`).join(" · ")}
+          {ledger.credit > 0.005 && (
+            <>
+              {" "}
+              — less {inr(ledger.credit)} paid ahead on later instalments, which
+              counts against it.
+            </>
+          )}
+        </p>
+      )}
       {classId && (
         <Link
           href={`/fees/dues?dues_class_id=${classId}`}
@@ -293,6 +465,21 @@ function StudentDuesSummary({
         </Link>
       )}
     </div>
+  );
+}
+
+/**
+ * A column heading with the fee head it belongs to written small above it:
+ * "SCHOOL FEE / Paid". Stands in for a spanning group row.
+ */
+function GroupedLabel({ group, label }: { group: string; label: string }) {
+  return (
+    <span className="inline-flex flex-col items-end leading-tight">
+      {/* Set like the heading under it, only lighter: a second typeface
+          size in one header row read as a mistake. */}
+      <span className="font-medium text-gray-400 dark:text-gray-500">{group}</span>
+      <span>{label}</span>
+    </span>
   );
 }
 
@@ -311,8 +498,15 @@ function DuesTable({
   showLeftOn,
   exportName,
   exportTitle,
+  onRemind,
 }: {
   rows: DuesRow[];
+  /**
+   * Opens the WhatsApp fee reminder for a row. Passed on the Dues tab only —
+   * a "remind" action on a student who owes nothing would be a bug with a
+   * button on it.
+   */
+  onRemind?: (row: DuesRow) => void;
   emptyMessage: string;
   /** Off when a single class is selected — the column would repeat one value. */
   showClass: boolean;
@@ -324,6 +518,14 @@ function DuesTable({
   exportName: string;
   exportTitle: string;
 }) {
+  // Full breakup (the default — the office asked for it) shows the working;
+  // Summary shows only the answer. The register
+  // had grown to a dozen money columns side by side, and the fee office could
+  // no longer tell which one to read. Both views are the same columns and the
+  // same rows, so sort, filters and the export carry across the switch.
+  const [view, setView] = useState<"summary" | "full">("full");
+  const full = view === "full";
+  const money = (n: number) => (n > 0 ? inr(n) : null);
   const columns = useMemo<TableColumns<DuesRow>>(
     () => ({
       admission_no: {
@@ -343,7 +545,7 @@ function DuesTable({
         filter: "text",
       },
       transport: {
-        label: "Transport",
+        label: "On Bus",
         value: (r) => (r.has_transport ? "Yes" : "No"),
       },
       // A leaver's money columns are frozen on this date. Without it a
@@ -359,38 +561,88 @@ function DuesTable({
             },
           }
         : {}),
-      // `sortValue` already holds the raw rupee amount for each of these, so
-      // `exportFormat` is all it takes for the exported column to be a number
-      // Excel can total — rather than the "₹1,23,456" text it shows on screen.
+      // Every money column carries its fee head in its name, because the
+      // export and the filter chips show the name with no group above it.
+      // `sortValue` holds the raw rupee amount, so `exportFormat` is all it
+      // takes for the exported column to be a number Excel can total.
+      //
+      // Each head reads as a sum, left to right:
+      //   To Be Paid − Paid − Discount = Due
+      // and the two Dues plus the late fee are Due Till Date.
+      school_billed: {
+        label: "School Fee To Be Paid Till Date",
+        value: (r) => inr(r.school.billedToDate),
+        sortValue: (r) => r.school.billedToDate,
+        exportFormat: "currency",
+      },
+      // Money received only. A discount settles a due with no money arriving,
+      // so it has its own column.
+      school_paid: {
+        label: "School Fee Paid",
+        value: (r) => inr(r.school.paid),
+        sortValue: (r) => r.school.paid,
+        exportFormat: "currency",
+      },
+      school_discount: {
+        label: "School Fee Discount",
+        value: (r) => money(r.school.discount),
+        sortValue: (r) => r.school.discount,
+        emptyLabel: "None",
+        exportFormat: "currency",
+      },
+      school_due: {
+        label: "School Fee Due",
+        value: (r) => money(r.school.due),
+        sortValue: (r) => r.school.due,
+        emptyLabel: "Nil",
+        exportFormat: "currency",
+      },
+      transport_billed: {
+        label: "Transport To Be Paid Till Date",
+        value: (r) => money(r.transport.billedToDate),
+        sortValue: (r) => r.transport.billedToDate,
+        emptyLabel: "Nil",
+        exportFormat: "currency",
+      },
+      // A bus discount is rare enough not to earn a column; it is counted
+      // here so the head still adds up.
+      transport_paid: {
+        label: "Transport Paid",
+        value: (r) => money(r.transport.paid + r.transport.discount),
+        sortValue: (r) => r.transport.paid + r.transport.discount,
+        emptyLabel: "Nil",
+        exportFormat: "currency",
+      },
+      transport_due: {
+        label: "Transport Due",
+        value: (r) => money(r.transport.due),
+        sortValue: (r) => r.transport.due,
+        emptyLabel: "Nil",
+        exportFormat: "currency",
+      },
+      late_fee: {
+        label: "Late Fee",
+        value: (r) => money(r.late_fee),
+        sortValue: (r) => r.late_fee,
+        emptyLabel: "None",
+        exportFormat: "currency",
+      },
+      dues: {
+        label: "Due Till Date",
+        value: (r) => (r.dues > 0 ? inr(r.dues) : "Nil"),
+        sortValue: (r) => r.dues,
+        exportFormat: "currency",
+      },
       expected: {
         label: "Annual Fee",
         value: (r) => inr(r.expected),
         sortValue: (r) => r.expected,
         exportFormat: "currency",
       },
-      billed_to_date: {
-        label: "Due Till Date",
-        value: (r) => inr(r.billed_to_date),
-        sortValue: (r) => r.billed_to_date,
-        exportFormat: "currency",
-      },
-      paid: {
-        label: "Paid",
-        value: (r) => inr(r.paid),
-        sortValue: (r) => r.paid,
-        exportFormat: "currency",
-      },
-      late_fee: {
-        label: "Late Fee",
-        value: (r) => (r.late_fee > 0 ? inr(r.late_fee) : null),
-        sortValue: (r) => r.late_fee,
-        emptyLabel: "None",
-        exportFormat: "currency",
-      },
-      dues: {
-        label: "Dues",
-        value: (r) => (r.dues > 0 ? inr(r.dues) : "Nil"),
-        sortValue: (r) => r.dues,
+      total_due: {
+        label: "Total Due (Whole Session)",
+        value: (r) => (r.total_outstanding > 0 ? inr(r.total_outstanding) : "Nil"),
+        sortValue: (r) => r.total_outstanding,
         exportFormat: "currency",
       },
       // Replaces the three separate "export all / with dues / cleared"
@@ -424,9 +676,58 @@ function DuesTable({
     );
   }
 
+  const colCount =
+    4 + (showClass ? 1 : 0) + (full ? 11 : 5) + 1 + (onRemind ? 1 : 0);
+  // A column that opens a fee head gets a heavier left rule, so the heads
+  // read as blocks without a second header row (which the column-resize
+  // handles cannot share a table with).
+  const headStart = "border-l-2 border-l-gray-300 dark:border-l-gray-600";
+  // One type treatment for every figure: same size, same weight, digits
+  // aligned. Colour is the only thing that varies, and only where it means
+  // something — red is owed, green is clear. The single exception is Due
+  // Till Date, the figure the register exists to show: it is bold on a
+  // tinted column so the eye lands on it first.
+  const num = "text-right tabular-nums";
+  const dash = <span className="text-gray-300 dark:text-gray-600">—</span>;
+  const amount = (n: number) => (n > 0 ? inr(n) : dash);
+  const due = (n: number) =>
+    n > 0 ? (
+      <span className="text-red-600 dark:text-red-400">{inr(n)}</span>
+    ) : (
+      <span className="text-green-600 dark:text-green-400">Nil</span>
+    );
+
   return (
     <>
-      <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
+      <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2">
+        <div
+          className="relative isolate inline-flex rounded-lg border p-0.5"
+          role="group"
+          aria-label="How much of the register to show"
+        >
+          <GlideIndicator
+            activeKey={view}
+            className="rounded-[min(var(--radius-md),12px)] bg-primary"
+          />
+          {(
+            [
+              ["full", "Full breakup"],
+              ["summary", "Summary"],
+            ] as const
+          ).map(([value, label]) => (
+            <Button
+              key={value}
+              size="sm"
+              variant={view === value ? "default" : "ghost"}
+              className={view === value ? "bg-transparent" : undefined}
+              data-glide-active={view === value || undefined}
+              onClick={() => setView(value)}
+              aria-pressed={view === value}
+            >
+              {label}
+            </Button>
+          ))}
+        </div>
         <TableFilterSummary
           ctl={table}
           total={rows.length}
@@ -439,8 +740,17 @@ function DuesTable({
           title={exportTitle}
           featureKey="fees"
         />
+        <p className="basis-full text-xs text-gray-500 dark:text-gray-400">
+          {full
+            ? "For each fee: To Be Paid − Paid − Discount = Due. "
+            : ""}
+          Due Till Date = School Fee Due + Transport Due + Late Fee. The school
+          fee and the bus fee are counted separately, so tuition paid ahead
+          does not cover an unpaid bus fee.
+        </p>
       </div>
-      <Table>
+      {/* Separate widths per view: the two layouts have different columns. */}
+      <Table stickyHeader tableId={`fees-dues:${view}`}>
         <TableHeader>
           <TableRow>
             <SortFilterHead ctl={table} col="admission_no" />
@@ -448,19 +758,71 @@ function DuesTable({
             {showClass && <SortFilterHead ctl={table} col="class_label" />}
             <SortFilterHead ctl={table} col="father_name" />
             <SortFilterHead ctl={table} col="transport" />
-            <SortFilterHead ctl={table} col="expected" align="right" />
-            <SortFilterHead ctl={table} col="billed_to_date" align="right" />
-            <SortFilterHead ctl={table} col="paid" align="right" />
-            <SortFilterHead ctl={table} col="late_fee" align="right" />
-            <SortFilterHead ctl={table} col="dues" align="right" />
+            {full && (
+              <>
+                <SortFilterHead ctl={table} col="school_billed" align="right" className={headStart}>
+                  <GroupedLabel group="School Fee" label="To Be Paid" />
+                </SortFilterHead>
+                <SortFilterHead ctl={table} col="school_paid" align="right">
+                  <GroupedLabel group="School Fee" label="Paid" />
+                </SortFilterHead>
+                <SortFilterHead ctl={table} col="school_discount" align="right">
+                  <GroupedLabel group="School Fee" label="Discount" />
+                </SortFilterHead>
+              </>
+            )}
+            <SortFilterHead
+              ctl={table}
+              col="school_due"
+              align="right"
+              className={full ? undefined : headStart}
+            >
+              <GroupedLabel group="School Fee" label="Due" />
+            </SortFilterHead>
+            {full && (
+              <>
+                <SortFilterHead ctl={table} col="transport_billed" align="right" className={headStart}>
+                  <GroupedLabel group="Transport" label="To Be Paid" />
+                </SortFilterHead>
+                <SortFilterHead ctl={table} col="transport_paid" align="right">
+                  <GroupedLabel group="Transport" label="Paid" />
+                </SortFilterHead>
+              </>
+            )}
+            <SortFilterHead ctl={table} col="transport_due" align="right">
+              <GroupedLabel group="Transport" label="Due" />
+            </SortFilterHead>
+            <SortFilterHead ctl={table} col="late_fee" align="right" className={headStart} />
+            <SortFilterHead
+              ctl={table}
+              col="dues"
+              align="right"
+              // Pinned to the right edge along with its cells below, so the
+              // figure everyone is looking for never scrolls out of view.
+              className="right-0 z-20! bg-gray-200! text-gray-900! shadow-[-1px_0_0_var(--color-gray-300)]! dark:bg-gray-700! dark:text-white!"
+            />
+            {full && (
+              <SortFilterHead ctl={table} col="expected" align="right" className={headStart}>
+                <GroupedLabel group="Whole Session" label="Annual Fee" />
+              </SortFilterHead>
+            )}
+            <SortFilterHead
+              ctl={table}
+              col="total_due"
+              align="right"
+              className={full ? undefined : headStart}
+            >
+              <GroupedLabel group="Whole Session" label="Total Due" />
+            </SortFilterHead>
             <SortFilterHead ctl={table} col="dues_bucket" />
+            {onRemind && <TableHead className="text-right">Remind</TableHead>}
           </TableRow>
         </TableHeader>
         <TableBody>
           {pagination.total === 0 && (
             <TableRow>
               <TableCell
-                colSpan={showClass ? 11 : 10}
+                colSpan={colCount}
                 className="py-10 text-center text-gray-500 dark:text-gray-400"
               >
                 No students match the column filters.
@@ -486,11 +848,11 @@ function DuesTable({
                     title={
                       r.billing_cutoff
                         ? `Billing stopped on ${r.billing_cutoff}. Nothing due after this date is charged.`
-                        : "No leaving date on record, so this student is still being billed to today. Set one on People \u2192 Students."
+                        : "No leaving date on record, so this student is still being billed to today. Set one on People → Students."
                     }
                   >
                     {r.enrollment_status === "terminated" ? "Terminated" : "Left"}
-                    {r.billing_cutoff ? ` \u00b7 ${r.billing_cutoff}` : ""}
+                    {r.billing_cutoff ? ` · ${r.billing_cutoff}` : ""}
                   </Badge>
                 )}
               </TableCell>
@@ -508,25 +870,63 @@ function DuesTable({
                     Yes
                   </Badge>
                 ) : (
-                  <span className="text-xs text-gray-400">—</span>
+                  <span className="text-xs text-gray-400">No</span>
                 )}
               </TableCell>
-              <TableCell className="text-right text-gray-500 dark:text-gray-400">
-                {inr(r.expected)}
+              {full && (
+                <>
+                  <TableCell className={cn(num, headStart)}>
+                    {inr(r.school.billedToDate)}
+                  </TableCell>
+                  <TableCell className={num}>{inr(r.school.paid)}</TableCell>
+                  <TableCell className={num}>{amount(r.school.discount)}</TableCell>
+                </>
+              )}
+              <TableCell className={cn(num, !full && headStart)}>
+                {due(r.school.due)}
               </TableCell>
-              <TableCell className="text-right">
-                {inr(r.billed_to_date)}
+              {/* A student never on the bus this session has no bus figures
+                  at all: a dash, not a "Nil" that reads as paid up. */}
+              {full && (
+                <>
+                  <TableCell className={cn(num, headStart)}>
+                    {amount(r.transport.billedToDate)}
+                  </TableCell>
+                  <TableCell className={num}>
+                    {amount(r.transport.paid + r.transport.discount)}
+                  </TableCell>
+                </>
+              )}
+              <TableCell className={num}>
+                {r.transport.expected > 0 || r.transport.paid > 0
+                  ? due(r.transport.due)
+                  : dash}
               </TableCell>
-              <TableCell className="text-right">{inr(r.paid)}</TableCell>
-              <TableCell className="text-right text-amber-700 dark:text-amber-400">
-                {r.late_fee > 0 ? inr(r.late_fee) : "—"}
-              </TableCell>
-              <TableCell className="text-right font-medium">
-                {r.dues > 0 ? (
-                  <span className="text-red-600 dark:text-red-400">{inr(r.dues)}</span>
+              <TableCell className={cn(num, headStart)}>
+                {r.late_fee > 0 ? (
+                  <span className="text-amber-700 dark:text-amber-400">{inr(r.late_fee)}</span>
                 ) : (
-                  <span className="text-green-600 dark:text-green-400">Nil</span>
+                  dash
                 )}
+              </TableCell>
+              <TableCell
+                className={cn(
+                  num,
+                  // Opaque fills: the cell is pinned, and the columns that
+                  // scroll under it must not show through.
+                  "sticky right-0 z-[1] font-bold shadow-[-1px_0_0_var(--color-gray-200)]",
+                  r.dues > 0
+                    ? "bg-red-50 dark:bg-red-950"
+                    : "bg-green-50 dark:bg-green-950"
+                )}
+              >
+                {due(r.dues)}
+              </TableCell>
+              {full && (
+                <TableCell className={cn(num, headStart)}>{inr(r.expected)}</TableCell>
+              )}
+              <TableCell className={cn(num, !full && headStart)}>
+                {r.total_outstanding > 0 ? inr(r.total_outstanding) : "Nil"}
               </TableCell>
               <TableCell>
                 <span
@@ -539,6 +939,22 @@ function DuesTable({
                   {r.dues > 0 ? "Has dues" : "Cleared"}
                 </span>
               </TableCell>
+              {onRemind && (
+                <TableCell className="text-right">
+                  {r.dues > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      onClick={() => onRemind(r)}
+                      title="Send a WhatsApp fee reminder to the parent"
+                      aria-label={`Send a WhatsApp fee reminder for ${r.full_name}`}
+                      className="text-green-600 dark:text-green-400 hover:text-green-700 hover:bg-green-50 dark:hover:bg-green-950/30"
+                    >
+                      <MessageSquare className="h-4 w-4" />
+                    </Button>
+                  )}
+                </TableCell>
+              )}
             </TableRow>
           ))}
         </TableBody>
@@ -558,6 +974,252 @@ function DuesTable({
  * so this renders nothing at all in the common case rather than a row of
  * "Late fee: none" noise.
  */
+type QuarterBasis = "due" | "session";
+
+/**
+ * The quarter-wise outstanding register: for every student, what is owed on
+ * each quarter's instalments, the bus fee, late fee and discounts, and the
+ * total. The fee office asked for exactly this — after a term of updates and
+ * discounts it could no longer tell "the exact outstanding amount and the
+ * quarter against which the amount is due".
+ *
+ * A quarter is the session quarter its instalment falls due in (April–June is
+ * Q1 for an April session), so 3- and 4-instalment classes share columns; a
+ * class with no instalment in a quarter shows nothing there.
+ *
+ * "Due till today" counts what has fallen due, and its Total is the Dues
+ * register's figure exactly. "Whole session" counts everything still unpaid,
+ * whether due yet or not. Either way Paid Ahead is money settled beyond its
+ * own instalment, or against none: it is why a total can be lower than the
+ * quarters it is made of.
+ */
+function QuarterTable({
+  rows,
+  basis,
+  showClass,
+  emptyMessage,
+}: {
+  rows: DuesRow[];
+  basis: QuarterBasis;
+  showClass: boolean;
+  emptyMessage: string;
+}) {
+  type QRow = DuesRow & {
+    q: Record<Quarter, number>;
+    bus: number;
+    paidAhead: number;
+    total: number;
+  };
+  const qrows = useMemo<QRow[]>(
+    () =>
+      rows.map((r) => {
+        const q = basis === "due" ? r.quarters_due : r.quarters_session;
+        const bus = basis === "due" ? r.transport_due : r.transport_session;
+        const gross = q[1] + q[2] + q[3] + q[4] + bus;
+        const owed =
+          basis === "due" ? r.dues - r.late_fee : r.total_outstanding - r.late_fee;
+        return {
+          ...r,
+          q,
+          bus,
+          paidAhead: Math.max(0, Math.round((gross - owed) * 100) / 100),
+          total: Math.round((owed + r.late_fee) * 100) / 100,
+        };
+      }),
+    [rows, basis]
+  );
+  const money = (n: number) => (n > 0 ? inr(n) : null);
+  const columns = useMemo<TableColumns<QRow>>(
+    () => ({
+      admission_no: { label: "Adm No", value: (r) => r.admission_no || null, filter: "text" },
+      full_name: { label: "Name", value: (r) => r.full_name, filter: "text" },
+      class_label: {
+        label: "Class",
+        value: (r) => r.class_label || null,
+        emptyLabel: "Unassigned",
+      },
+      q1: { label: "Q1 (Apr–Jun)", value: (r) => money(r.q[1]), sortValue: (r) => r.q[1], emptyLabel: "Nil", exportFormat: "currency" },
+      q2: { label: "Q2 (Jul–Sep)", value: (r) => money(r.q[2]), sortValue: (r) => r.q[2], emptyLabel: "Nil", exportFormat: "currency" },
+      q3: { label: "Q3 (Oct–Dec)", value: (r) => money(r.q[3]), sortValue: (r) => r.q[3], emptyLabel: "Nil", exportFormat: "currency" },
+      q4: { label: "Q4 (Jan–Mar)", value: (r) => money(r.q[4]), sortValue: (r) => r.q[4], emptyLabel: "Nil", exportFormat: "currency" },
+      bus: { label: "Transport", value: (r) => money(r.bus), sortValue: (r) => r.bus, emptyLabel: "Nil", exportFormat: "currency" },
+      late_fee: { label: "Late Fee", value: (r) => money(r.late_fee), sortValue: (r) => r.late_fee, emptyLabel: "None", exportFormat: "currency" },
+      discount: { label: "Discount", value: (r) => money(r.discount), sortValue: (r) => r.discount, emptyLabel: "None", exportFormat: "currency" },
+      paid_ahead: { label: "Paid Ahead", value: (r) => money(r.paidAhead), sortValue: (r) => r.paidAhead, emptyLabel: "None", exportFormat: "currency" },
+      total: { label: "Total Outstanding", value: (r) => (r.total > 0 ? inr(r.total) : "Nil"), sortValue: (r) => r.total, exportFormat: "currency" },
+    }),
+    []
+  );
+  const table = useTableControls({ rows: qrows, columns });
+  const pagination = useTablePagination(table.rows, {
+    defaultPageSize: 50,
+    resetKey: `quarters:${basis}:${table.filterSummary.map((f) => `${f.label}=${f.value}`).join("|")}`,
+  });
+  // Column totals over the filtered rows, so a filtered view adds up too.
+  const totals = useMemo(() => {
+    const t = { q1: 0, q2: 0, q3: 0, q4: 0, bus: 0, late: 0, discount: 0, ahead: 0, total: 0 };
+    for (const r of table.rows) {
+      t.q1 += r.q[1];
+      t.q2 += r.q[2];
+      t.q3 += r.q[3];
+      t.q4 += r.q[4];
+      t.bus += r.bus;
+      t.late += r.late_fee;
+      t.discount += r.discount;
+      t.ahead += r.paidAhead;
+      t.total += r.total;
+    }
+    return t;
+  }, [table.rows]);
+
+  if (rows.length === 0) {
+    return <p className="text-center py-8 text-gray-400 dark:text-gray-500 text-sm">{emptyMessage}</p>;
+  }
+  const cell = (n: number) => (n > 0 ? inr(n) : "—");
+  return (
+    <>
+      <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
+        <TableFilterSummary ctl={table} total={qrows.length} shown={table.rows.length} className="mb-0 mr-auto" />
+        <TableExportButton
+          ctl={table}
+          filename={basis === "due" ? "fee-dues-by-quarter" : "fee-session-outstanding-by-quarter"}
+          title={basis === "due" ? "Quarter-wise Dues (till today)" : "Quarter-wise Outstanding (whole session)"}
+          featureKey="fees"
+        />
+      </div>
+      <Table stickyHeader>
+        <TableHeader>
+          <TableRow>
+            <SortFilterHead ctl={table} col="admission_no" />
+            <SortFilterHead ctl={table} col="full_name" />
+            {showClass && <SortFilterHead ctl={table} col="class_label" />}
+            <SortFilterHead ctl={table} col="q1" align="right" />
+            <SortFilterHead ctl={table} col="q2" align="right" />
+            <SortFilterHead ctl={table} col="q3" align="right" />
+            <SortFilterHead ctl={table} col="q4" align="right" />
+            <SortFilterHead ctl={table} col="bus" align="right" />
+            <SortFilterHead ctl={table} col="late_fee" align="right" />
+            <SortFilterHead ctl={table} col="discount" align="right" />
+            <SortFilterHead ctl={table} col="paid_ahead" align="right" />
+            <SortFilterHead ctl={table} col="total" align="right" />
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {pagination.total === 0 && (
+            <TableRow>
+              <TableCell colSpan={showClass ? 12 : 11} className="py-10 text-center text-gray-500 dark:text-gray-400">
+                No students match the column filters.
+              </TableCell>
+            </TableRow>
+          )}
+          {pagination.pageRows.map((r) => (
+            <TableRow key={r.student_id}>
+              <TableCell className="font-medium">{r.admission_no}</TableCell>
+              <TableCell>
+                <Link
+                  href={`/fees/payments?student_id=${r.student_id}`}
+                  className="text-blue-600 hover:underline dark:text-blue-400"
+                  title="Open this student's payments & history"
+                >
+                  {r.full_name}
+                </Link>
+              </TableCell>
+              {showClass && (
+                <TableCell className="text-gray-600 dark:text-gray-300">{r.class_label || "Unassigned"}</TableCell>
+              )}
+              {([1, 2, 3, 4] as const).map((q) => (
+                <TableCell
+                  key={q}
+                  className={cn("text-right tabular-nums", r.q[q] > 0 && "font-medium text-red-700 dark:text-red-400")}
+                >
+                  {cell(r.q[q])}
+                </TableCell>
+              ))}
+              <TableCell className={cn("text-right tabular-nums", r.bus > 0 && "font-medium text-red-700 dark:text-red-400")}>
+                {cell(r.bus)}
+              </TableCell>
+              <TableCell className="text-right tabular-nums text-amber-700 dark:text-amber-400">{cell(r.late_fee)}</TableCell>
+              <TableCell className="text-right tabular-nums text-gray-600 dark:text-gray-300">{cell(r.discount)}</TableCell>
+              <TableCell
+                className="text-right tabular-nums text-gray-600 dark:text-gray-300"
+                title="Paid beyond its own instalment, or against no current instalment — it counts against the total"
+              >
+                {r.paidAhead > 0 ? `−${inr(r.paidAhead)}` : "—"}
+              </TableCell>
+              <TableCell className="text-right tabular-nums font-semibold">{r.total > 0 ? inr(r.total) : "Nil"}</TableCell>
+            </TableRow>
+          ))}
+          {table.rows.length > 1 && (
+            <TableRow className="bg-gray-50 dark:bg-muted/40 font-semibold">
+              <TableCell colSpan={showClass ? 3 : 2}>Total ({table.rows.length} students)</TableCell>
+              <TableCell className="text-right tabular-nums">{cell(totals.q1)}</TableCell>
+              <TableCell className="text-right tabular-nums">{cell(totals.q2)}</TableCell>
+              <TableCell className="text-right tabular-nums">{cell(totals.q3)}</TableCell>
+              <TableCell className="text-right tabular-nums">{cell(totals.q4)}</TableCell>
+              <TableCell className="text-right tabular-nums">{cell(totals.bus)}</TableCell>
+              <TableCell className="text-right tabular-nums">{cell(totals.late)}</TableCell>
+              <TableCell className="text-right tabular-nums">{cell(totals.discount)}</TableCell>
+              <TableCell className="text-right tabular-nums">{totals.ahead > 0 ? `−${inr(totals.ahead)}` : "—"}</TableCell>
+              <TableCell className="text-right tabular-nums">{cell(totals.total)}</TableCell>
+            </TableRow>
+          )}
+        </TableBody>
+      </Table>
+      <TablePaginationBar ctl={pagination} noun="students" />
+    </>
+  );
+}
+
+const INSTALMENT_STATE: Record<
+  InstalmentPosition["state"],
+  { label: string; className: string }
+> = {
+  paid: { label: "Paid", className: "bg-green-100 text-green-700 dark:bg-green-950/30 dark:text-green-400" },
+  part: { label: "Part paid", className: "bg-amber-100 text-amber-800 dark:bg-amber-950/30 dark:text-amber-300" },
+  overdue: { label: "Overdue", className: "bg-red-100 text-red-700 dark:bg-red-950/30 dark:text-red-400" },
+  due: { label: "Due", className: "bg-red-100 text-red-700 dark:bg-red-950/30 dark:text-red-400" },
+  upcoming: { label: "Not yet due", className: "bg-gray-100 text-gray-600 dark:bg-muted dark:text-gray-300" },
+};
+
+/** One line of the instalment ledger, under its fee card. */
+function InstalmentPositionLine({
+  row,
+  showQuarterLabel,
+}: {
+  row: InstalmentPosition;
+  showQuarterLabel: boolean;
+}) {
+  const state = INSTALMENT_STATE[row.state];
+  return (
+    <div className="mt-2 border-t border-gray-100 dark:border-border pt-2 text-xs">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {row.quarter && (
+          <span className="rounded bg-gray-100 dark:bg-muted px-1.5 py-0.5 font-medium text-gray-700 dark:text-gray-300">
+            Q{row.quarter}
+          </span>
+        )}
+        {showQuarterLabel && row.months && (
+          <span className="text-gray-500 dark:text-gray-400">{formatMonthSpan(row.months)}</span>
+        )}
+        <span className={cn("rounded px-1.5 py-0.5 font-medium", state.className)}>{state.label}</span>
+      </div>
+      <p className="mt-1 text-gray-600 dark:text-gray-300 tabular-nums">
+        Paid {inr(row.paid)}
+        {row.discount > 0 ? ` · Discount ${inr(row.discount)}` : ""}
+        {row.outstanding > 0 ? (
+          <>
+            {" · "}
+            <span className="font-medium text-gray-900 dark:text-white">
+              Outstanding {inr(row.outstanding)}
+            </span>
+            {row.dueNow > 0 && row.dueNow < row.outstanding ? ` (${inr(row.dueNow)} due now)` : ""}
+          </>
+        ) : null}
+      </p>
+    </div>
+  );
+}
+
 function LateFeeNote({
   line,
   settled,
@@ -655,11 +1317,14 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
   const searchParams = useSearchParams();
   const initialStudentId = searchParams.get("student_id");
 
-  // Caller role — admins refund/edit directly; editors must file change
-  // requests instead. Stays null until loaded, which keeps the dialog
-  // disabled rather than guessing wrong. (See migration-056 + the
-  // EDITOR_MUST_REQUEST gate in /api/admin and /api/fees/.../refund.)
+  // Caller role — editors must file change requests for edits/deletes; a
+  // refund is stricter still: only a *super admin* (migration 135) refunds
+  // directly, everyone else files a refund request. Stays null until loaded,
+  // which keeps the dialog disabled rather than guessing wrong. (See
+  // migration-056 + the EDITOR_MUST_REQUEST gate in /api/admin and
+  // /api/fees/.../refund.)
   const [userRole, setUserRole] = useState<"admin" | "editor" | null>(null);
+  const [isSuperAdmin, setIsSuperAdmin] = useState<boolean | null>(null);
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -669,17 +1334,80 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
       if (!user || cancelled) return;
       const { data } = await supabase
         .from("profiles")
-        .select("role")
+        .select("role, is_super_admin")
         .eq("id", user.id)
         .maybeSingle();
       if (cancelled) return;
       setUserRole(data?.role === "admin" ? "admin" : "editor");
+      setIsSuperAdmin(data?.role === "admin" && data?.is_super_admin === true);
     })();
     return () => {
       cancelled = true;
     };
   }, [supabase]);
   const isEditor = userRole === "editor";
+  // Everyone but a super admin requests a refund rather than performing it.
+  const mustRequestRefund = userRole !== null && isSuperAdmin !== true;
+
+  // Requests still awaiting review, so the desk sees a change is in flight
+  // rather than filing it again — or wondering whether the last one went
+  // anywhere. The API would refuse a second request on the same payment (the
+  // one-pending-per-row index) or the same discount (validateWaiver) anyway;
+  // these markers are how that shows on screen before anyone tries.
+  //   pendingByPayment — payment id → a refund, correction or deletion asked for
+  //   pendingDiscounts — discounts filed against an instalment, not yet applied
+  const [pendingByPayment, setPendingByPayment] = useState<
+    Map<string, PendingPaymentRequest>
+  >(new Map());
+  const [pendingDiscounts, setPendingDiscounts] = useState<
+    Array<{ student_id: string; fee_structure_id: string; amount: number }>
+  >([]);
+  const loadPendingRequests = useCallback(async () => {
+    try {
+      const res = await adminFetch("/api/fees/change-requests?status=pending");
+      if (!res.ok) return;
+      const data = await res.json();
+      const byPayment = new Map<string, PendingPaymentRequest>();
+      const discounts: Array<{ student_id: string; fee_structure_id: string; amount: number }> = [];
+      for (const r of (data.requests ?? []) as Array<{
+        target_id: string | null;
+        action: string;
+        proposed_changes: Record<string, unknown> | null;
+      }>) {
+        const pc = r.proposed_changes ?? {};
+        if (r.action === "insert") {
+          if (
+            pc.payment_method === "waiver" &&
+            typeof pc.student_id === "string" &&
+            typeof pc.fee_structure_id === "string"
+          ) {
+            discounts.push({
+              student_id: pc.student_id,
+              fee_structure_id: pc.fee_structure_id,
+              amount: Number(pc.waiver_amount ?? 0),
+            });
+          }
+          continue;
+        }
+        if (!r.target_id) continue;
+        byPayment.set(
+          r.target_id,
+          r.action === "delete"
+            ? "delete"
+            : isRefundRequest(r.action, r.proposed_changes)
+              ? "refund"
+              : "correction"
+        );
+      }
+      setPendingByPayment(byPayment);
+      setPendingDiscounts(discounts);
+    } catch {
+      // The markers are a courtesy; the API still refuses a duplicate request.
+    }
+  }, []);
+  useEffect(() => {
+    void loadPendingRequests();
+  }, [loadPendingRequests]);
 
   // Fee structures state
   const [feeStructures, setFeeStructures] = useState<FeeStructure[]>([]);
@@ -722,6 +1450,11 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
   const [studentStopFeeAmount, setStudentStopFeeAmount] = useState<
     number | null
   >(null);
+  // The open student's transport history (migration 140), and every stop fee
+  // of the session, so the bus fee is priced month by month at the stop the
+  // student was on.
+  const [studentTransportPeriods, setStudentTransportPeriods] = useState<TransportPeriod[]>([]);
+  const [sessionStopFees, setSessionStopFees] = useState<StopFeeLookup[]>([]);
   const [studentStopFeeFrequency, setStudentStopFeeFrequency] =
     useState<FeeFrequency>("monthly");
   const [studentFeeStructures, setStudentFeeStructures] = useState<
@@ -758,6 +1491,9 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
   // Which side of the register is open, in the URL so the dashboard's
   // "Paid" / "Remaining" tiles can land on the matching list.
   const [duesTab, setDuesTab] = useUrlState("dues_tab", "dues-list");
+  // Quarter-wise tab: count what has fallen due, or the whole session.
+  const [quarterBasis, setQuarterBasis] = useUrlState("quarter_basis", "due");
+  const [quarterOwingOnly, setQuarterOwingOnly] = useState(true);
   const [duesSearch, setDuesSearch] = useState("");
   const [duesRows, setDuesRows] = useState<DuesRow[]>([]);
   const [duesLoading, setDuesLoading] = useState(false);
@@ -768,10 +1504,13 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
     // or "stop:<uuid>" (bus_stop_id); we decode at submit time. Keeps the state
     // model simple and the UI single-select even though the underlying FK lives
     // on two columns.
-    fee_target: "",
+    // What this payment is for: any mix of instalments (fee structure ids)
+    // and months of the student's bus fee (YYYY-MM). One receipt for all.
+    fs_ids: [] as string[],
     amount_paid: "",
     payment_method: "cash" as (typeof PAYMENT_METHODS)[number],
-    month: "",
+    months: [] as string[],
+    payment_date: todayISO(),
     cheque_number: "",
     cheque_date: "",
     bank_name: "",
@@ -788,7 +1527,38 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
   const [refundForm, setRefundForm] = useState({ amount: "", reason: "" });
   const [refundSubmitting, setRefundSubmitting] = useState(false);
 
+  // Correcting a recorded payment: the day it was paid, how it was paid and
+  // the details that go with that, and a transport payment's month. Admins
+  // apply it directly; editors file a change request. The payment row type
+  // is the history table's own.
+  const [correctPayment, setCorrectPayment] = useState<
+    (typeof studentPayments)[number] | null
+  >(null);
+  const [correctForm, setCorrectForm] = useState<
+    PaymentMethodDetails & {
+      payment_date: string;
+      payment_method: string;
+      month: string;
+      reason: string;
+    }
+  >({
+    payment_date: "",
+    payment_method: "cash",
+    month: "",
+    reason: "",
+    ...EMPTY_PAYMENT_DETAILS,
+  });
+  const [correctSubmitting, setCorrectSubmitting] = useState(false);
+  // payment id → its corrections, for the "Corrected" marker in history.
+  const [paymentCorrections, setPaymentCorrections] = useState<
+    Record<string, PaymentCorrection[]>
+  >({});
+
   const [waiverOpen, setWaiverOpen] = useState(false);
+
+  // The student a WhatsApp fee reminder is being composed for; null closes it.
+
+  const [reminderStudent, setReminderStudent] = useState<FeeReminderTarget | null>(null);
   const [waiverForm, setWaiverForm] = useState({
     fee_structure_id: "",
     waiver_amount: "",
@@ -796,6 +1566,16 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
     month: "",
   });
   const [waiverSubmitting, setWaiverSubmitting] = useState(false);
+  // "single": one instalment, as before. "spread": one total split across
+  // the unpaid instalments — a concession decided once Q1 and Q2 are paid
+  // used to be divided by hand into one request per instalment.
+  const [waiverMode, setWaiverMode] = useState<"single" | "spread">("single");
+  // Changing or removing a recorded discount.
+  const [discountEdit, setDiscountEdit] = useState<
+    (typeof studentPayments)[number] | null
+  >(null);
+  const [discountEditForm, setDiscountEditForm] = useState({ amount: "", reason: "" });
+  const [discountEditSubmitting, setDiscountEditSubmitting] = useState(false);
 
   // Academic year. The date range is needed as well as the id: a student
   // counts as "new" (and so owes the admission fee) when their admission date
@@ -895,6 +1675,13 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
       .order("enrollment_date", { ascending: false })
       .limit(1)
       .maybeSingle();
+
+    const periods = enrollment?.id
+      ? (await loadTransportPeriods(supabase, { enrollmentIds: [enrollment.id as string] })).get(
+          enrollment.id as string
+        ) ?? []
+      : [];
+    setStudentTransportPeriods(periods);
 
     const classRaw = (enrollment?.classes as unknown as { name: string; section: string } | null) ?? null;
     const className = classRaw?.name ?? "";
@@ -1001,6 +1788,22 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
       })[]) ?? []
     );
     setPaymentsLoading(false);
+
+    // Which of these payments have been corrected — read through the API,
+    // since the audit log is admin-only under RLS and the clerk needs it too.
+    // Keyed by payment id, so a late answer for a student since closed
+    // matches no row on screen.
+    try {
+      const res = await adminFetch(
+        `/api/fees/payments/corrections?student_id=${student.id}`
+      );
+      if (res.ok) {
+        const data = await res.json();
+        setPaymentCorrections(data.corrections ?? {});
+      }
+    } catch {
+      // The marker is a courtesy; the history still loads without it.
+    }
   }, [supabase, academicYearId]);
 
   // Re-fetch the full Student row by id (the roster select only carries a few
@@ -1033,11 +1836,51 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
     setStudentFeeStructures([]);
     setStudentPayments([]);
     setStudentResults([]);
+    setPaymentCorrections({});
+    setStudentTransportPeriods([]);
   }, []);
 
+  // Closing a student also drops ?student_id. The dues register links here
+  // with it, and left in the URL it made a refresh reopen the student the
+  // office had just finished with.
+  const dropStudentFromUrl = useCallback(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("student_id")) return;
+    url.searchParams.delete("student_id");
+    window.history.replaceState(null, "", url.toString());
+  }, []);
+
+  const studentSearchRef = useRef<HTMLInputElement>(null);
+
+  // Back to the student list, keeping whatever was typed in the search.
+  const closeStudent = useCallback(() => {
+    clearSelectedStudent();
+    dropStudentFromUrl();
+  }, [clearSelectedStudent, dropStudentFromUrl]);
+
+  // Done with this student: an empty search with the cursor in it, ready for
+  // the next name. Moving on used to mean leaving Payment Management,
+  // coming back and refreshing — the search box stayed on screen, but its
+  // matches only rendered while no student was open, and the only way back
+  // to the list was a button that appeared when a class had been picked.
+  const startNextStudent = useCallback(() => {
+    closeStudent();
+    setClassStudentSearch("");
+    requestAnimationFrame(() => {
+      const el = studentSearchRef.current;
+      if (!el) return;
+      el.scrollIntoView({ block: "center", behavior: "smooth" });
+      el.focus({ preventScroll: true });
+    });
+  }, [closeStudent]);
+
   // Deep-link: if ?student_id=... is in URL, auto-select that student once.
+  // Not before the session is known: selectStudent reads the year to pick the
+  // student's schedule, stop fee and history, and opened early it showed the
+  // fee cards with no position under them and no transport card at all.
   useEffect(() => {
-    if (!initialStudentId) return;
+    if (!initialStudentId || !academicYearId) return;
     let cancelled = false;
     (async () => {
       const { data } = await supabase
@@ -1052,7 +1895,39 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
     return () => {
       cancelled = true;
     };
-  }, [initialStudentId, supabase, selectStudent]);
+  }, [initialStudentId, academicYearId, supabase, selectStudent]);
+
+  // The session changed under an open student (the picker, or the current
+  // year resolving after a deep link): reload them for the year now shown,
+  // or the cards keep the old year's schedule beside the new year's roster.
+  const selectedStudentRef = useRef<Student | null>(null);
+  useEffect(() => {
+    selectedStudentRef.current = selectedStudent;
+  }, [selectedStudent]);
+  const lastSelectYearRef = useRef<string>("");
+  useEffect(() => {
+    if (!academicYearId || lastSelectYearRef.current === academicYearId) return;
+    const first = lastSelectYearRef.current === "";
+    lastSelectYearRef.current = academicYearId;
+    if (first) return;
+    const open = selectedStudentRef.current;
+    if (open) void selectStudent(open);
+    // selectStudent is keyed on academicYearId, which is the dependency here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [academicYearId]);
+
+  // Every stop fee of the session, for pricing a transport history.
+  useEffect(() => {
+    if (!academicYearId) return;
+    let cancelled = false;
+    (async () => {
+      const { stopFees } = await loadSessionStopFees(supabase, academicYearId);
+      if (!cancelled) setSessionStopFees(stopFees);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [supabase, academicYearId]);
 
   // Fetch classes once (for dues tab filter)
   useEffect(() => {
@@ -1295,10 +2170,27 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
               ? feeLineLabel(p.fee_structure)
               : null,
       },
-      amount: { label: "Amount", value: (p) => p.amount_paid, filter: "none" },
+      // The month a payment covers, separate from the day it was paid — a
+      // bus fee for April paid on 3 May is filed under April. Filterable so
+      // the office can pull up "every April transport payment" and check it.
+      month: {
+        label: "Month",
+        value: (p) => formatFeeMonth(p.month),
+        sortValue: (p) => feeMonthSortKey(p.month),
+        exportValue: (p) => formatFeeMonth(p.month),
+      },
+      // A discount shows its value, not the ₹0 its row stores as cash.
+      amount: {
+        label: "Amount",
+        value: (p) => paymentDisplayAmount(p),
+        filter: "none",
+      },
       method: {
         label: "Method",
-        value: (p) => p.payment_method?.replace("_", " ") ?? null,
+        value: (p) =>
+          isDiscountPayment(p)
+            ? "discount"
+            : p.payment_method?.replace("_", " ") ?? null,
       },
       receipt: {
         label: "Receipt",
@@ -1314,22 +2206,23 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
     columns: paymentColumns,
   });
 
-  const downloadReceipt = async (paymentId: string) => {
+  const [receiptBusyId, setReceiptBusyId] = useState<string | null>(null);
+  const downloadReceipt = async (paymentId: string, receiptNo: string | null) => {
+    setReceiptBusyId(paymentId);
     try {
       const res = await adminFetch(
         `/api/fees/receipt?payment_id=${paymentId}`
       );
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        toast.error(data.error || "Failed to generate receipt");
-        return;
-      }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      window.open(url, "_blank", "noopener");
-      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      const failure = await saveResponse(
+        res,
+        `fee-receipt_${receiptNo ?? paymentId}.pdf`,
+        "Failed to generate receipt"
+      );
+      if (failure) toast.error(failure);
     } catch {
-      toast.error("Failed to download receipt");
+      toast.error("Couldn't download the receipt. Check your connection and try again.");
+    } finally {
+      setReceiptBusyId(null);
     }
   };
 
@@ -1434,11 +2327,26 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
       const stopFeesById = new Map(
         stopFeeRows.map((f) => [f.bus_stop_id, f])
       );
+      // Every stop's fee, for students whose transport history spans stops,
+      // and the session's histories in one read (migration 140).
+      const allStopFees: StopFeeLookup[] = stopFeeRows.map((f) => ({
+        bus_stop_id: f.bus_stop_id,
+        stop_name: "",
+        amount: f.amount,
+        frequency: f.frequency,
+        is_active: true,
+      }));
+      const periodsByEnrollment = await loadTransportPeriods(supabase, {
+        academicYearId,
+      });
 
       const studentIds = (enrollments ?? []).map((e) => e.student_id as string);
       type PayRow = {
         student_id: string;
         fee_structure_id: string | null;
+        bus_stop_id: string | null;
+        month: string | null;
+        payment_method: string | null;
         amount_paid: number;
         waiver_amount: number;
         refund_amount: number | null;
@@ -1464,7 +2372,7 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
           let q = supabase
             .from("fee_payments")
             .select(
-              "student_id, fee_structure_id, amount_paid, waiver_amount, refund_amount, status"
+              "student_id, fee_structure_id, bus_stop_id, month, payment_method, amount_paid, waiver_amount, refund_amount, status"
             )
             .in("status", ["paid", "partial", "refunded"])
             .eq("academic_year_id", academicYearId);
@@ -1507,6 +2415,18 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
       // (legacy monthly/quarterly rows, transport stop fees): they run with the
       // academic year, so periods elapse from its start.
       const yearStartDate = academicYearRange?.start_date ?? null;
+      const monthList =
+        academicYearRange?.start_date && academicYearRange?.end_date
+          ? sessionMonths(academicYearRange.start_date, academicYearRange.end_date)
+          : [];
+      // Group receipts by student once; filtering the whole list per student
+      // is quadratic across a school.
+      const paymentsByStudent = new Map<string, PayRow[]>();
+      for (const pay of payments) {
+        const list = paymentsByStudent.get(pay.student_id);
+        if (list) list.push(pay);
+        else paymentsByStudent.set(pay.student_id, [pay]);
+      }
       const rows: DuesRow[] = (enrollments ?? []).map((e) => {
         const stu = e.students as unknown as {
           full_name: string;
@@ -1545,20 +2465,34 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                   frequency: stopFee.frequency,
                   is_active: true,
                 },
+                ...allStopFees.filter((f) => f.bus_stop_id !== stopFee.bus_stop_id),
               ]
-            : [],
+            : allStopFees,
+          transportPeriods: periodsByEnrollment.get(e.id as string) ?? null,
+          sessionMonthList: monthList,
+          admissionDate: stu?.admission_date,
         });
         // With "include leavers" on, the register prices students who are no
         // longer on the roll. Their schedule stops on the day they left — the
         // whole reason the arrears column stayed honest after migration 123.
         const billingCutoff = resolveBillingCutoff(e as BillableEnrollment);
+        const studentPays = paymentsByStudent.get(e.student_id as string) ?? [];
         const breakdown = computeDuesBreakdown({
           lines,
-          payments: payments.filter((pay) => pay.student_id === e.student_id),
+          payments: studentPays,
           today,
           yearStartDate,
           billingCutoff,
         });
+        const ledger = computeInstalmentLedger({
+          lines,
+          payments: studentPays,
+          today,
+          yearStartDate,
+          sessionMonthList: monthList,
+          billingCutoff,
+        });
+        const sum = (q: Record<Quarter, number>) => q[1] + q[2] + q[3] + q[4];
         return {
           student_id: e.student_id as string,
           admission_no: stu?.admission_no ?? "",
@@ -1573,6 +2507,15 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
           paid: breakdown.paid,
           late_fee: breakdown.lateFee,
           dues: breakdown.dues,
+          discount: ledger.discount,
+          school: breakdown.school,
+          transport: breakdown.transport,
+          total_outstanding: breakdown.totalOutstanding,
+          quarters_due: ledger.dueByQuarter.academic,
+          quarters_session: ledger.outstandingByQuarter.academic,
+          transport_due: sum(ledger.dueByQuarter.transport),
+          transport_session: sum(ledger.outstandingByQuarter.transport),
+          credit: ledger.credit,
         };
       });
       rows.sort((a, b) => b.dues - a.dues || a.full_name.localeCompare(b.full_name));
@@ -1641,7 +2584,7 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
   // is resolved from bus_stop_fees (migration 074); a one-side facility bills
   // the per-student override.
   const applicableFeeLines = useMemo<EffectiveFeeLine[]>(() => {
-    const stopFees: StopFeeLookup[] =
+    const current: StopFeeLookup[] =
       studentBusStopId && studentStopFeeAmount != null
         ? [
             {
@@ -1653,6 +2596,12 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
             },
           ]
         : [];
+    // The current stop's fee first, then every other stop of the session —
+    // a history can price months at a stop the student has since left.
+    const stopFees = [
+      ...current,
+      ...sessionStopFees.filter((f) => f.bus_stop_id !== studentBusStopId),
+    ];
     return resolveEffectiveFeeLines({
       structures: studentFeeStructures,
       studentStreamId: selectedStudentStreamId,
@@ -1662,8 +2611,18 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
       direction: studentTransportDirection,
       feeOverride: studentTransportFeeOverride,
       stopFees,
+      transportPeriods: studentTransportPeriods,
+      sessionMonthList:
+        academicYearRange?.start_date && academicYearRange?.end_date
+          ? sessionMonths(academicYearRange.start_date, academicYearRange.end_date)
+          : [],
+      admissionDate: selectedStudent?.admission_date,
     });
   }, [
+    selectedStudent?.admission_date,
+    sessionStopFees,
+    studentTransportPeriods,
+    academicYearRange,
     studentFeeStructures,
     selectedStudentStreamId,
     selectedStudentType,
@@ -1695,6 +2654,183 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
       ),
     [studentPayments, academicYearId]
   );
+
+  // The session's months, for reading which month a payment names.
+  const studentSessionMonthList = useMemo(
+    () =>
+      academicYearRange?.start_date && academicYearRange?.end_date
+        ? sessionMonths(academicYearRange.start_date, academicYearRange.end_date)
+        : [],
+    [academicYearRange]
+  );
+
+  // The student's bus fee, month by month: what each session month owes and
+  // has been paid. Drives the month strip on the transport card and the
+  // month picker in Record Payment — the same figures the payments route
+  // checks a multi-month payment against.
+  const transportLine = useMemo(
+    () => applicableFeeLines.find((l) => l.kind === "transport_stop") ?? null,
+    [applicableFeeLines]
+  );
+  const transportMonths = useMemo<TransportMonthStatus[]>(() => {
+    if (!transportLine || !academicYearRange?.start_date || !academicYearRange?.end_date) {
+      return [];
+    }
+    return transportMonthLedger({
+      months: sessionMonths(academicYearRange.start_date, academicYearRange.end_date),
+      fee: transportLine.amount,
+      monthFees: transportLine.kind === "transport_stop" ? transportLine.month_fees : null,
+      busStopId: transportLine.id,
+      payments: yearPayments,
+      today: todayISO(),
+    });
+  }, [transportLine, academicYearRange, yearPayments]);
+  const transportMonthByKey = useMemo(
+    () => new Map(transportMonths.map((tm) => [tm.month, tm])),
+    [transportMonths]
+  );
+  // The months a person can act on. June is not charged, so it is not a
+  // month to pay — it is left out rather than shown greyed, as the fee
+  // office asked.
+  const visibleTransportMonths = useMemo(
+    () => transportMonths.filter((tm) => tm.state !== "free"),
+    [transportMonths]
+  );
+  // Months that can still be ticked in Record Payment, for the quick picks:
+  // everything owed today, and everything still to come in the session. A
+  // parent paying the whole year at once ticks the lot in one click.
+  const payableTransportMonths = useMemo(
+    () => visibleTransportMonths.filter((tm) => tm.state !== "paid" && tm.state !== "off"),
+    [visibleTransportMonths]
+  );
+  const dueTransportMonths = useMemo(
+    () => payableTransportMonths.filter((tm) => tm.state === "due" || tm.state === "part"),
+    [payableTransportMonths]
+  );
+
+  // The open student's position instalment by instalment — the same ledger
+  // the Quarter-wise register is built from, so the two always agree.
+  const selectedLedger = useMemo<InstalmentLedger | null>(() => {
+    if (!selectedStudent || !academicYearId) return null;
+    return computeInstalmentLedger({
+      lines: applicableFeeLines,
+      payments: yearPayments,
+      today: todayISO(),
+      yearStartDate: academicYearRange?.start_date ?? null,
+      sessionMonthList:
+        academicYearRange?.start_date && academicYearRange?.end_date
+          ? sessionMonths(academicYearRange.start_date, academicYearRange.end_date)
+          : [],
+      billingCutoff: selectedBillingCutoff,
+    });
+  }, [
+    selectedStudent,
+    academicYearId,
+    applicableFeeLines,
+    yearPayments,
+    academicYearRange,
+    selectedBillingCutoff,
+  ]);
+  const ledgerRowByLine = useMemo(() => {
+    const m = new Map<string, InstalmentPosition[]>();
+    for (const row of selectedLedger?.rows ?? []) {
+      const list = m.get(row.line.id);
+      if (list) list.push(row);
+      else m.set(row.line.id, [row]);
+    }
+    return m;
+  }, [selectedLedger]);
+
+  // Every instalment the payment form offers, with what it still owes. A
+  // legacy recurring row is charged per period, so it offers one period.
+  const payableInstalments = useMemo(
+    () =>
+      applicableFeeLines
+        .filter((l) => l.kind === "fee_structure")
+        .map((line) => {
+          const row = ledgerRowByLine.get(line.id)?.[0];
+          const remaining = Math.max(
+            0,
+            Math.min(Number(line.amount), row ? row.outstanding : Number(line.amount))
+          );
+          return { line, row, remaining: Math.round(remaining * 100) / 100 };
+        }),
+    [applicableFeeLines, ledgerRowByLine]
+  );
+
+  // Everything ticked, priced, and how the typed amount would split across
+  // it — oldest due first, only the last-due part-paid. The payments route
+  // runs the same allocateOldestFirst() on the same figures.
+  const collectionItems = useMemo(() => {
+    const items: Array<{ key: string; label: string; due: string; remaining: number }> = [];
+    for (const id of newPayment.fs_ids) {
+      const it = payableInstalments.find((p) => p.line.id === id);
+      if (!it) continue;
+      items.push({
+        key: `fs:${id}`,
+        label: feeLineLabel(it.line),
+        due: it.line.due_date ?? academicYearRange?.start_date ?? "",
+        remaining: it.remaining,
+      });
+    }
+    for (const m of newPayment.months) {
+      const tm = transportMonthByKey.get(m);
+      if (!tm) continue;
+      items.push({
+        key: `bus:${m}`,
+        label: `Transport — ${formatFeeMonth(m)}`,
+        due: `${m}-01`,
+        remaining: tm.remaining,
+      });
+    }
+    return items;
+  }, [newPayment.fs_ids, newPayment.months, payableInstalments, transportMonthByKey, academicYearRange]);
+
+  const collectionPreview = useMemo<CollectionAllocation | null>(() => {
+    if (collectionItems.length === 0) {
+      return { ok: false, error: "Tick what this payment is for." };
+    }
+    const amount = parseFloat(newPayment.amount_paid);
+    if (!Number.isFinite(amount) || amount <= 0) return null;
+    return allocateOldestFirst(amount, collectionItems, { one: "fee", many: "fees" });
+  }, [collectionItems, newPayment.amount_paid]);
+
+  // Ticking or unticking re-prices the payment at what everything ticked
+  // still owes; the amount can then be lowered for a part-payment.
+  const repriced = (fsIds: string[], months: string[]) => {
+    const owed =
+      fsIds.reduce(
+        (sum, id) => sum + (payableInstalments.find((p) => p.line.id === id)?.remaining ?? 0),
+        0
+      ) + months.reduce((sum, m) => sum + (transportMonthByKey.get(m)?.remaining ?? 0), 0);
+    return owed > 0 ? String(Math.round(owed * 100) / 100) : "";
+  };
+  const toggleInstalment = (id: string, on: boolean) => {
+    const fsIds = on
+      ? [...new Set([...newPayment.fs_ids, id])]
+      : newPayment.fs_ids.filter((x) => x !== id);
+    setNewPayment({ ...newPayment, fs_ids: fsIds, amount_paid: repriced(fsIds, newPayment.months) });
+  };
+  const toggleTransportMonth = (month: string) => {
+    const nextMonths = newPayment.months.includes(month)
+      ? newPayment.months.filter((m) => m !== month)
+      : [...newPayment.months, month].sort();
+    setNewPayment({
+      ...newPayment,
+      months: nextMonths,
+      amount_paid: repriced(newPayment.fs_ids, nextMonths),
+    });
+  };
+  // Tick a whole run of months at once — what is due today, or everything
+  // left in the session for a parent paying the bus fee in advance.
+  const selectTransportMonths = (months: string[]) => {
+    const nextMonths = [...months].sort();
+    setNewPayment({
+      ...newPayment,
+      months: nextMonths,
+      amount_paid: repriced(newPayment.fs_ids, nextMonths),
+    });
+  };
 
   const selectedStudentDues = useMemo<DuesBreakdown | null>(() => {
     if (!selectedStudent || !academicYearId) return null;
@@ -1873,7 +3009,12 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
   // structure stops appearing in dues / record-payment dropdowns without
   // discarding receipt history.
   const handleDeleteStructure = async (id: string) => {
-    if (!confirm("Delete this fee structure? This cannot be undone.")) return;
+    const ok = await confirmAction({
+      title: "Delete this fee structure?",
+      description: "This cannot be undone.",
+      confirmLabel: "Delete fee structure",
+    });
+    if (!ok) return;
 
     const result = await adminApi({
       action: "delete",
@@ -1890,9 +3031,13 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
     const blockedByFK = (result.error ?? "").toLowerCase().includes("cannot delete");
     if (
       blockedByFK &&
-      confirm(
-        "This fee has recorded payments and cannot be deleted. Deactivate it instead? It will be hidden from dues and the record-payment dialog, but receipts stay intact."
-      )
+      (await confirmAction({
+        title: "Deactivate it instead?",
+        description:
+          "This fee has recorded payments and cannot be deleted. Deactivated, it will be hidden from dues and the record-payment dialog, but receipts stay intact.",
+        confirmLabel: "Deactivate fee",
+        hold: false,
+      }))
     ) {
       const deact = await adminApi({
         action: "update",
@@ -1933,10 +3078,11 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
     }
     setRefundSubmitting(true);
     try {
-      // Editor branch: file a change request instead of refunding directly.
-      // The proposed_changes describe a refund — admin's approve endpoint
-      // stamps refunded_at/refunded_by from the approver, not the requester.
-      if (isEditor) {
+      // Request branch (editors and non-super admins): file a change request
+      // instead of refunding directly. The proposed_changes describe a refund
+      // — the approve endpoint stamps refunded_at/refunded_by from the
+      // approving super admin, not the requester.
+      if (mustRequestRefund) {
         const res = await adminFetch("/api/fees/change-requests", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1957,14 +3103,15 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
           toast.error(data.error ?? "Failed to file refund request");
           return;
         }
-        toast.success("Refund request filed for admin review.");
+        toast.success("Refund request filed — a super admin will review it.");
         setRefundOpen(false);
         setRefundForm({ amount: "", reason: "" });
         setRefundPaymentId(null);
+        void loadPendingRequests();
         return;
       }
 
-      // Admin branch: direct refund.
+      // Super-admin branch: direct refund.
       const res = await adminFetch(
         `/api/fees/payments/${refundPaymentId}/refund`,
         {
@@ -1991,7 +3138,226 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
     }
   };
 
+  const openCorrectPayment = (p: (typeof studentPayments)[number]) => {
+    setCorrectPayment(p);
+    setCorrectForm({
+      payment_date: p.payment_date ?? todayISO(),
+      payment_method: p.payment_method,
+      // The month picker takes YYYY-MM. A day-book import stored "APR"-style
+      // months; those start blank and are shown as the current value.
+      month: /^\d{4}-\d{2}$/.test(p.month ?? "") ? (p.month as string) : "",
+      reason: "",
+      cheque_number: p.cheque_number ?? "",
+      cheque_date: p.cheque_date ?? "",
+      bank_name: p.bank_name ?? "",
+      payer_name: p.payer_name ?? "",
+      transaction_ref: p.transaction_ref ?? "",
+      payment_provider: p.payment_provider ?? "",
+    });
+  };
+
+  const handleCorrectPayment = async () => {
+    if (!correctPayment || !selectedStudent) return;
+    const f = correctForm;
+    const p = correctPayment;
+    if (!f.payment_date) {
+      toast.error("Please enter the payment date");
+      return;
+    }
+    if (f.payment_date > todayISO()) {
+      toast.error("Payment date cannot be in the future");
+      return;
+    }
+    if (f.reason.trim().length < 5) {
+      toast.error("Reason is required (min 5 chars)");
+      return;
+    }
+    // Send what changed; the server keeps only the details the resulting
+    // method uses and checks them against it.
+    const body: Record<string, unknown> = { reason: f.reason.trim() };
+    if (f.payment_date !== p.payment_date) body.payment_date = f.payment_date;
+    if (f.payment_method !== p.payment_method) body.payment_method = f.payment_method;
+    for (const key of DETAIL_KEYS) body[key] = f[key];
+    if (p.bus_stop_id && f.month && f.month !== (p.month ?? "")) body.month = f.month;
+
+    setCorrectSubmitting(true);
+    try {
+      const res = await adminFetch(`/api/fees/payments/${p.id}/correct`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast.error(data.error ?? "Failed to correct the payment", { duration: 8000 });
+        return;
+      }
+      toast.success(
+        data.pending
+          ? "Correction request filed — an admin will review it. The payment stays as it is until then."
+          : "Payment corrected. The change and your reason are in the fee audit log."
+      );
+      setCorrectPayment(null);
+      selectStudent(selectedStudent);
+      if (data.pending) void loadPendingRequests();
+    } finally {
+      setCorrectSubmitting(false);
+    }
+  };
+
   // Record a fee waiver — counts toward "no dues" without a cash receipt.
+  // Instalments a spread discount can land on: unpaid, and not already
+  // carrying a discount (applied or awaiting approval) — one per instalment.
+  const spreadTargets = useMemo(() => {
+    if (!selectedStudent) return { targets: [] as InstalmentPosition[], skipped: [] as InstalmentPosition[] };
+    const open = (selectedLedger?.rows ?? []).filter(
+      (r) => r.kind === "fee_structure" && r.outstanding > 0.005
+    );
+    const hasDiscount = (r: InstalmentPosition) =>
+      r.discount > 0 ||
+      pendingDiscounts.some(
+        (d) => d.student_id === selectedStudent.id && d.fee_structure_id === r.line.id
+      );
+    return {
+      targets: open.filter((r) => !hasDiscount(r)),
+      skipped: open.filter(hasDiscount),
+    };
+  }, [selectedLedger, pendingDiscounts, selectedStudent]);
+
+  // The spread: proportional to what each instalment still owes, so a 10%
+  // concession is 10% of every remaining instalment. Paise go to the last.
+  const spreadPreview = useMemo(() => {
+    if (waiverMode !== "spread") return null;
+    const total = parseFloat(waiverForm.waiver_amount);
+    const { targets } = spreadTargets;
+    if (targets.length === 0) {
+      return { ok: false as const, error: "No unpaid instalment without a discount is left to spread over." };
+    }
+    if (!Number.isFinite(total) || total <= 0) return null;
+    const owed = targets.reduce((sum, r) => sum + r.outstanding, 0);
+    if (total > owed + 0.005) {
+      return {
+        ok: false as const,
+        error: `₹${total} is more than the unpaid instalments still owe (${inr(owed)}).`,
+      };
+    }
+    const slices = targets.map((r) => ({
+      row: r,
+      amount: Math.round(((total * r.outstanding) / owed) * 100) / 100,
+    }));
+    const drift = Math.round((total - slices.reduce((sum, x) => sum + x.amount, 0)) * 100) / 100;
+    slices[slices.length - 1].amount = Math.round((slices[slices.length - 1].amount + drift) * 100) / 100;
+    return { ok: true as const, slices: slices.filter((x) => x.amount > 0) };
+  }, [waiverMode, waiverForm.waiver_amount, spreadTargets]);
+
+  const handleSpreadWaiver = async () => {
+    if (!selectedStudent || !spreadPreview) return;
+    if (!spreadPreview.ok) {
+      toast.error(spreadPreview.error);
+      return;
+    }
+    if (waiverForm.waiver_reason.trim().length < 5) {
+      toast.error("Waiver reason is required (min 5 chars)");
+      return;
+    }
+    setWaiverSubmitting(true);
+    let done = 0;
+    let pending = false;
+    const failures: string[] = [];
+    try {
+      // One discount per instalment, one after another — each passes the
+      // same cap and duplicate checks a single discount does.
+      for (const slice of spreadPreview.slices) {
+        const res = await adminFetch("/api/fees/waivers", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            student_id: selectedStudent.id,
+            fee_structure_id: slice.row.line.id,
+            waiver_amount: slice.amount,
+            waiver_reason: waiverForm.waiver_reason.trim(),
+            month: "",
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          done += 1;
+          if (data.pending) pending = true;
+        } else {
+          failures.push(`${feeLineLabel(slice.row.line)}: ${data.error ?? "failed"}`);
+        }
+      }
+    } finally {
+      setWaiverSubmitting(false);
+    }
+    if (done > 0) {
+      toast.success(
+        pending
+          ? `${done} discount request${done === 1 ? "" : "s"} filed — an admin will review them together.`
+          : `Discount recorded on ${done} instalment${done === 1 ? "" : "s"}.`
+      );
+    }
+    if (failures.length > 0) toast.error(failures.join(" · "), { duration: 12000 });
+    if (failures.length === 0) {
+      setWaiverOpen(false);
+      setWaiverMode("single");
+      setWaiverForm({ fee_structure_id: "", waiver_amount: "", waiver_reason: "", month: "" });
+    }
+    selectStudent(selectedStudent);
+    void loadPendingRequests();
+  };
+
+  const submitDiscountEdit = async (remove: boolean) => {
+    if (!discountEdit || !selectedStudent) return;
+    const reason = discountEditForm.reason.trim();
+    if (reason.length < 5) {
+      toast.error("Reason is required (min 5 chars)");
+      return;
+    }
+    const amount = parseFloat(discountEditForm.amount);
+    if (!remove && (!Number.isFinite(amount) || amount <= 0)) {
+      toast.error("Enter the new discount amount");
+      return;
+    }
+    if (
+      remove &&
+      !(await confirmAction({
+        title: "Remove this discount?",
+        description: "The amount it covered becomes payable again on its instalment.",
+        confirmLabel: isEditor ? "Request removal" : "Remove discount",
+        // An editor only files a request; nothing changes until it is approved.
+        hold: !isEditor,
+      }))
+    ) {
+      return;
+    }
+    setDiscountEditSubmitting(true);
+    try {
+      const res = await adminFetch(`/api/fees/discounts/${discountEdit.id}`, {
+        method: remove ? "DELETE" : "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(remove ? { reason } : { waiver_amount: amount, reason }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error ?? "Failed to update the discount", { duration: 8000 });
+        return;
+      }
+      toast.success(
+        data.pending
+          ? "Request filed — an admin will review it. The discount stays as it is until then."
+          : remove
+            ? "Discount removed. The change and your reason are in the fee audit log."
+            : "Discount changed. The change and your reason are in the fee audit log."
+      );
+      setDiscountEdit(null);
+      selectStudent(selectedStudent);
+      if (data.pending) void loadPendingRequests();
+    } finally {
+      setDiscountEditSubmitting(false);
+    }
+  };
+
   const handleRecordWaiver = async () => {
     if (!selectedStudent) return;
     const amt = parseFloat(waiverForm.waiver_amount);
@@ -2040,6 +3406,7 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
         month: "",
       });
       selectStudent(selectedStudent);
+      if (data.pending) void loadPendingRequests();
     } finally {
       setWaiverSubmitting(false);
     }
@@ -2054,17 +3421,30 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
       toast.error("Please enter a valid amount");
       return;
     }
-    if (!newPayment.fee_target) {
-      toast.error("Please select a fee");
+    if (newPayment.fs_ids.length === 0 && newPayment.months.length === 0) {
+      toast.error("Tick what this payment is for");
       return;
     }
-    // Decode the dropdown value: "fs:<uuid>" → fee_structure_id,
-    // "stop:<uuid>" → bus_stop_id. Server enforces the XOR.
-    const [kind, id] = newPayment.fee_target.split(":");
-    const fkPayload =
-      kind === "stop"
-        ? { bus_stop_id: id }
-        : { fee_structure_id: id };
+    if (collectionPreview && !collectionPreview.ok) {
+      toast.error(collectionPreview.error);
+      return;
+    }
+    if (!newPayment.payment_date) {
+      toast.error("Please enter the payment date");
+      return;
+    }
+    if (newPayment.payment_date > todayISO()) {
+      toast.error("Payment date cannot be in the future");
+      return;
+    }
+    // Instalments by id (their month comes from the schedule); bus months
+    // against the student's stop.
+    const items = [
+      ...newPayment.fs_ids.map((id) => ({ fee_structure_id: id })),
+      ...(transportLine
+        ? newPayment.months.map((m) => ({ bus_stop_id: transportLine.id, month: m }))
+        : []),
+    ];
 
     setPaymentSubmitting(true);
     const m = newPayment.payment_method;
@@ -2073,10 +3453,10 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         student_id: selectedStudent.id,
-        ...fkPayload,
         amount_paid: amount,
         payment_method: m,
-        month: newPayment.month || "",
+        items,
+        payment_date: newPayment.payment_date,
         // Only send the fields that apply to the chosen method. Sending
         // the rest as empty strings is fine — the schema treats empty as
         // undefined — but we keep the body lean.
@@ -2102,13 +3482,24 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
     if (!res.ok) {
       toast.error(data.error || "Failed to record payment");
     } else {
-      toast.success(`Payment recorded. Receipt: ${data.payment.receipt_number}`);
+      // The office takes fees in a queue: offer the next student right here.
+      const rowsRecorded = ((data.payments ?? []) as unknown[]).length;
+      toast.success(
+        `Payment recorded${
+          rowsRecorded > 1 ? ` for ${rowsRecorded} fees on one receipt` : ""
+        }. Receipt: ${data.payment.receipt_number}`,
+        {
+        duration: 8000,
+        action: { label: "Next student", onClick: startNextStudent },
+        }
+      );
       setRecordPaymentOpen(false);
       setNewPayment({
-        fee_target: "",
+        fs_ids: [],
         amount_paid: "",
         payment_method: "cash",
-        month: "",
+        months: [],
+        payment_date: todayISO(),
         cheque_number: "",
         cheque_date: "",
         bank_name: "",
@@ -2225,17 +3616,13 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                 <CardContent>
                   <div className="flex items-center justify-between mb-4">
                     <div className="flex items-center gap-3">
-                      <NativeSelect
+                      <ClassSelect
+                        classes={CLASS_NAMES}
+                        allLabel="All classes"
                         value={classFilter}
-                        onChange={(e) => setClassFilter(e.target.value)}
-                      >
-                        <option value="">All Classes</option>
-                        {CLASS_NAMES.map((cn) => (
-                          <option key={cn} value={cn}>
-                            {cn}
-                          </option>
-                        ))}
-                      </NativeSelect>
+                        onValueChange={setClassFilter}
+                        className="sm:w-56"
+                      />
                     </div>
                     <Button
                       className="bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900"
@@ -2246,11 +3633,11 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                     </Button>
                   </div>
 
-                  {structuresLoading ? (
-                    <div className="flex justify-center py-12">
-                      <Loader2 className="h-6 w-6 animate-spin text-navy-900 dark:text-white" />
-                    </div>
-                  ) : feeStructures.length === 0 ? (
+                  <SkeletonHandoff
+                    loading={structuresLoading}
+                    skeleton={<TableSkeleton toolbar columns={9} />}
+                  >
+                  {() => feeStructures.length === 0 ? (
                     <p className="text-center py-12 text-gray-500 dark:text-gray-400">
                       No fee structures found.
                     </p>
@@ -2396,6 +3783,7 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                     </Table>
                     </>
                   )}
+                  </SkeletonHandoff>
                 </CardContent>
               </Card>
           </div>
@@ -2445,56 +3833,99 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
             <CardContent>
               {/* Class picker + name filter */}
               <div className="flex flex-col sm:flex-row sm:items-end gap-3 mb-6">
-                <div>
+                <div className="w-full sm:w-auto">
                   <Label className="mb-2 block text-xs font-medium">
                     Class
                   </Label>
-                  <NativeSelect
+                  <ClassSelect
+                    classes={classesList}
+                    allLabel="All classes"
                     value={paymentsClassId}
-                    onChange={(e) => {
-                      setPaymentsClassId(e.target.value);
-                      clearSelectedStudent();
+                    onValueChange={(id) => {
+                      setPaymentsClassId(id);
+                      closeStudent();
                       setClassStudentSearch("");
                     }}
-                    className="block min-w-[220px]"
-                  >
-                    <option value="">All classes</option>
-                    {classesList.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {formatClassName(c)}
-                      </option>
-                    ))}
-                  </NativeSelect>
+                    className="sm:w-56"
+                  />
                 </div>
                 <div className="flex-1">
-                  <Label className="mb-2 block text-xs font-medium">
-                    Search Students
+                  <Label
+                    htmlFor="payments-student-search"
+                    className="mb-2 block text-xs font-medium"
+                  >
+                    {selectedStudent ? "Search Another Student" : "Search Students"}
                   </Label>
-                  <div className="relative">
-                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400 dark:text-gray-500" />
-                    <Input
-                      placeholder="Search by name, admission no or father…"
-                      value={classStudentSearch}
-                      onChange={(e) => setClassStudentSearch(e.target.value)}
-                      className="pl-10"
-                    />
-                  </div>
+                  <SearchInput
+                    className="sm:w-72 sm:focus-within:w-[28rem] sm:data-filled:w-[28rem]"
+                    id="payments-student-search"
+                    ref={studentSearchRef}
+                    placeholder={selectedStudent ? "Next student…" : "Search students…"}
+                    hint={
+                      selectedStudent
+                        ? "Type the next student's name, admission no or father…"
+                        : "Search by name, admission no or father…"
+                    }
+                    value={classStudentSearch}
+                    // With a student open, the box searches for the next
+                    // one: focusing selects the old text so typing replaces
+                    // it, and the first keystroke closes this student and
+                    // brings back the matching list.
+                    onFocus={(e) => {
+                      if (selectedStudent) e.currentTarget.select();
+                    }}
+                    onValueChange={(v) => {
+                      setClassStudentSearch(v);
+                      if (selectedStudent) closeStudent();
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        setClassStudentSearch("");
+                        return;
+                      }
+                      if (e.key !== "Enter" || selectedStudent) return;
+                      // Enter opens the only match — type, Enter, record.
+                      if (!classStudentSearch.trim()) return;
+                      if (filteredClassStudents.length === 1) {
+                        e.preventDefault();
+                        void selectStudentById(filteredClassStudents[0].id);
+                      } else if (
+                        filteredClassStudents.length === 0 &&
+                        studentResults.length === 1
+                      ) {
+                        e.preventDefault();
+                        void selectStudent(studentResults[0]);
+                      }
+                    }}
+                  />
                 </div>
               </div>
 
               {selectedStudent && (
                 <>
-                  {paymentsClassId && (
+                  {/* Always offered: it used to appear only once a class had
+                      been picked, so a student found under "All classes" had
+                      no way back to the list short of leaving the page. */}
+                  <div className="mb-4 -ml-2 flex flex-wrap items-center gap-1">
                     <Button
                       variant="ghost"
                       size="sm"
-                      onClick={clearSelectedStudent}
-                      className="mb-4 -ml-2 text-gray-600 dark:text-gray-300"
+                      onClick={closeStudent}
+                      className="text-gray-600 dark:text-gray-300"
                     >
                       <ArrowLeft className="h-4 w-4 mr-1" />
-                      Back to class list
+                      {paymentsClassId ? "Back to class list" : "Back to student list"}
                     </Button>
-                  )}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={startNextStudent}
+                      className="text-gray-600 dark:text-gray-300"
+                    >
+                      <Search className="h-4 w-4 mr-1" />
+                      Next student
+                    </Button>
+                  </div>
                   <div className="flex items-center justify-between mb-4">
                     <div>
                       <h3 className="font-heading text-lg font-semibold text-navy-900 dark:text-white">
@@ -2508,7 +3939,25 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                           : ""}
                       </p>
                     </div>
-                    <div className="flex gap-2">
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        variant="outline"
+                        onClick={() =>
+                          setReminderStudent({
+                            id: selectedStudent.id,
+                            full_name: selectedStudent.full_name,
+                          })
+                        }
+                        disabled={!selectedStudentDues || selectedStudentDues.dues < 1}
+                        title={
+                          selectedStudentDues && selectedStudentDues.dues >= 1
+                            ? "Send the parent a WhatsApp reminder quoting today's dues"
+                            : "Nothing is pending today, so there is nothing to remind about"
+                        }
+                      >
+                        <MessageSquare className="h-4 w-4 mr-2" />
+                        WhatsApp Reminder
+                      </Button>
                       <Button
                         variant="outline"
                         onClick={() => setWaiverOpen(true)}
@@ -2532,6 +3981,7 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                   {selectedStudentDues && (
                     <StudentDuesSummary
                       dues={selectedStudentDues}
+                      ledger={selectedLedger}
                       loading={paymentsLoading}
                       classId={paymentsClassId || selectedStudentClassId}
                     />
@@ -2586,6 +4036,24 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                               <p className="text-xs text-gray-400 dark:text-gray-500">
                                 {subtitle}
                               </p>
+                              {/* The bus fee month by month: which months are
+                                  paid, part-paid, due, or still to come. */}
+                              {isTransport && visibleTransportMonths.length > 0 && (
+                                <div className="mt-2 flex flex-wrap gap-1" aria-label="Bus fee by month">
+                                  {visibleTransportMonths.map((tm) => (
+                                    <span
+                                      key={tm.month}
+                                      title={TRANSPORT_MONTH_TITLE(tm)}
+                                      className={cn(
+                                        "rounded border px-1.5 py-0.5 text-[10px] font-medium",
+                                        TRANSPORT_MONTH_CLASS[tm.state]
+                                      )}
+                                    >
+                                      {shortMonth(tm.month)}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
                               {/* The surcharge terms belong next to the fee
                                   they apply to — an office answering "why is
                                   this ₹600 more" shouldn't have to open the
@@ -2594,6 +4062,32 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                                 line={line}
                                 settled={settledByLine.get(line.id) ?? 0}
                               />
+                              {/* Where this line stands: paid, discounted,
+                                  and what is still owed on it — per quarter
+                                  for a bus fee. */}
+                              {(ledgerRowByLine.get(line.id) ?? []).map((row) => (
+                                <InstalmentPositionLine
+                                  key={row.key}
+                                  row={row}
+                                  showQuarterLabel={isTransport}
+                                />
+                              ))}
+                              {(() => {
+                                // A discount filed for this instalment and
+                                // not yet approved — so it isn't filed twice.
+                                const waiting = pendingDiscounts
+                                  .filter(
+                                    (d) =>
+                                      d.student_id === selectedStudent.id &&
+                                      d.fee_structure_id === line.id
+                                  )
+                                  .reduce((sum, d) => sum + d.amount, 0);
+                                return waiting > 0 ? (
+                                  <p className="mt-1 text-xs text-amber-700 dark:text-amber-400">
+                                    {inr(waiting)} discount awaiting approval
+                                  </p>
+                                ) : null;
+                              })()}
                             </div>
                           );
                         })}
@@ -2605,11 +4099,11 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                   <h4 className="text-sm font-medium text-gray-500 dark:text-gray-400 mb-2">
                     Payment History
                   </h4>
-                  {paymentsLoading ? (
-                    <div className="flex justify-center py-8">
-                      <Loader2 className="h-5 w-5 animate-spin text-navy-900 dark:text-white" />
-                    </div>
-                  ) : studentPayments.length === 0 ? (
+                  <SkeletonHandoff
+                    loading={paymentsLoading}
+                    skeleton={<TableSkeleton toolbar columns={7} rows={4} />}
+                  >
+                  {() => studentPayments.length === 0 ? (
                     <p className="text-center py-8 text-gray-400 dark:text-gray-500 text-sm">
                       No payments recorded yet.
                     </p>
@@ -2634,6 +4128,7 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                         <TableRow>
                           <SortFilterHead ctl={paymentTable} col="payment_date" />
                           <SortFilterHead ctl={paymentTable} col="type" />
+                          <SortFilterHead ctl={paymentTable} col="month" />
                           <SortFilterHead ctl={paymentTable} col="amount" />
                           <SortFilterHead ctl={paymentTable} col="method" />
                           <SortFilterHead ctl={paymentTable} col="receipt" />
@@ -2644,7 +4139,7 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                       <TableBody>
                         {paymentTable.rows.length === 0 && (
                           <TableRow>
-                            <TableCell colSpan={7} className="py-10 text-center text-gray-500 dark:text-gray-400">
+                            <TableCell colSpan={8} className="py-10 text-center text-gray-500 dark:text-gray-400">
                               No payments match the column filters.
                             </TableCell>
                           </TableRow>
@@ -2659,15 +4154,63 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                                   ? feeLineLabel(p.fee_structure)
                                   : "--"}
                             </TableCell>
+                            <TableCell className="whitespace-nowrap">
+                              {/* A bus payment saved without a month (before
+                                  months were required) can't be placed on
+                                  the month strip or the quarter report, and
+                                  only counts as money paid ahead. Say so, and
+                                  offer the fix. */}
+                              {p.bus_stop_id &&
+                              !sessionMonthOf(p.month, studentSessionMonthList) ? (
+                                !correctionLockReason(p) && !pendingByPayment.has(p.id) ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => openCorrectPayment(p)}
+                                    className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-300"
+                                    title="This bus payment names no month, so it can't be placed on one. Click to set the month it was for."
+                                  >
+                                    {formatFeeMonth(p.month) ?? "No month"} · set month
+                                  </button>
+                                ) : (
+                                  <span className="text-amber-700 dark:text-amber-400">
+                                    {formatFeeMonth(p.month) ?? "No month"}
+                                  </span>
+                                )
+                              ) : (
+                                formatFeeMonth(p.month) ?? "--"
+                              )}
+                            </TableCell>
                             <TableCell>
                               {new Intl.NumberFormat("en-IN", {
                                 style: "currency",
                                 currency: "INR",
                                 maximumFractionDigits: 0,
-                              }).format(p.amount_paid)}
+                              }).format(paymentDisplayAmount(p))}
+                              {isDiscountPayment(p) && (
+                                <span className="block text-[11px] text-gray-500 dark:text-gray-400">
+                                  discount, no cash
+                                </span>
+                              )}
                             </TableCell>
-                            <TableCell className="capitalize">
-                              {p.payment_method?.replace("_", " ") ?? "--"}
+                            <TableCell>
+                              <span className="capitalize">
+                                {isDiscountPayment(p)
+                                  ? "Discount"
+                                  : p.payment_method === "historical_unknown"
+                                    ? "Unknown (imported)"
+                                    : p.payment_method?.replace("_", " ") ?? "--"}
+                              </span>
+                              {paymentCorrections[p.id]?.length ? (
+                                <Badge
+                                  variant="outline"
+                                  className="ml-1.5 text-[10px] font-normal"
+                                  title={paymentCorrections[p.id]
+                                    .map(describeCorrection)
+                                    .join("\n")}
+                                >
+                                  Corrected
+                                </Badge>
+                              ) : null}
                             </TableCell>
                             <TableCell className="font-mono text-xs">
                               {p.receipt_number ?? "--"}
@@ -2678,14 +4221,65 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                                 <Button
                                   variant="ghost"
                                   size="icon-sm"
-                                  onClick={() => downloadReceipt(p.id)}
+                                  onClick={() => downloadReceipt(p.id, p.receipt_number)}
+                                  disabled={receiptBusyId === p.id}
                                   className="text-green-600 dark:text-green-400 hover:text-green-700 hover:bg-green-50 dark:hover:bg-green-950/30"
                                   title="Download fee receipt (school + parent copy)"
+                                  aria-label="Download fee receipt"
                                 >
-                                  <Download className="h-4 w-4" />
+                                  {receiptBusyId === p.id ? (
+                                    <Loader2 className="h-4 w-4 animate-spin" />
+                                  ) : (
+                                    <Download className="h-4 w-4" />
+                                  )}
                                 </Button>
+                                {/* Discounts, gateway payments and refunded
+                                    rows can't be corrected (correctionLockReason). */}
+                                {/* While a correction is waiting for review the
+                                    pencil gives way to its marker below: a
+                                    second request on the row would be refused. */}
+                                {isDiscountPayment(p) &&
+                                  p.status !== "refunded" &&
+                                  !pendingByPayment.has(p.id) && (
+                                    <Button
+                                      variant="ghost"
+                                      size="icon-sm"
+                                      onClick={() => {
+                                        setDiscountEdit(p);
+                                        setDiscountEditForm({
+                                          amount: String(p.waiver_amount ?? ""),
+                                          reason: "",
+                                        });
+                                      }}
+                                      disabled={userRole === null}
+                                      title="Change or remove this discount"
+                                      aria-label="Change or remove discount"
+                                    >
+                                      <Pencil className="h-4 w-4" />
+                                    </Button>
+                                  )}
+                                {!correctionLockReason(p) && !pendingByPayment.has(p.id) && (
+                                  <Button
+                                    variant="ghost"
+                                    size="icon-sm"
+                                    onClick={() => openCorrectPayment(p)}
+                                    disabled={userRole === null}
+                                    title="Correct this payment — date, payment mode and its details"
+                                    aria-label="Correct payment"
+                                  >
+                                    <Pencil className="h-4 w-4" />
+                                  </Button>
+                                )}
                                 {/* Refund applies only to genuine cash receipts that haven't been refunded yet. */}
-                                {p.status !== "refunded" &&
+                                {pendingByPayment.has(p.id) ? (
+                                  <Badge
+                                    variant="secondary"
+                                    className="bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300 text-[10px]"
+                                    title={PENDING_REQUEST_LABEL[pendingByPayment.get(p.id)!].title}
+                                  >
+                                    {PENDING_REQUEST_LABEL[pendingByPayment.get(p.id)!].label}
+                                  </Badge>
+                                ) : p.status !== "refunded" &&
                                 p.payment_method !== "waiver" ? (
                                   <Button
                                     variant="ghost"
@@ -2713,15 +4307,16 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                     </Table>
                     </>
                   )}
+                  </SkeletonHandoff>
                 </>
               )}
 
               {!selectedStudent && (
-                classStudentsLoading ? (
-                  <div className="flex justify-center py-12">
-                    <Loader2 className="h-5 w-5 animate-spin text-navy-900 dark:text-white" />
-                  </div>
-                ) : filteredClassStudents.length === 0 ? (
+                <SkeletonHandoff
+                  loading={classStudentsLoading}
+                  skeleton={<TableSkeleton toolbar columns={paymentsClassId ? 4 : 5} />}
+                >
+                {() => filteredClassStudents.length === 0 ? (
                   <div className="py-12">
                     <p className="text-center text-gray-400 dark:text-gray-500 text-sm">
                       {classStudents.length === 0
@@ -2826,7 +4421,8 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                     </TableBody>
                   </Table>
                   </>
-                )
+                )}
+                </SkeletonHandoff>
               )}
 
             </CardContent>
@@ -2842,57 +4438,21 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
               {/* The basis of the figures has to be stated: a register that
                   silently mixed "owed now" with "owed by March" would name
                   every student a defaulter from day one of the session. */}
-              <p className="mb-4 text-xs text-gray-500 dark:text-gray-400">
-                Dues are counted as of{" "}
-                <span className="font-medium">
-                  {new Date().toLocaleDateString("en-IN", {
-                    day: "numeric",
-                    month: "long",
-                    year: "numeric",
-                  })}
-                </span>
-                . Instalments that fall due later in the session are shown under
-                Annual Fee but are not treated as arrears.
-              </p>
-              <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3 mb-4">
-                <div>
-                  <Label className="text-xs font-medium">Class</Label>
-                  <NativeSelect
-                    value={duesClassId}
-                    onChange={(e) => setDuesClassId(e.target.value)}
-                    className="block mt-1 min-w-[220px]"
-                  >
-                    <option value="">All classes</option>
-                    {classesList.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {formatClassName(c)}
-                      </option>
-                    ))}
-                  </NativeSelect>
-                </div>
-                <label className="flex items-center gap-2 text-sm mt-1 sm:mt-5">
-                  <Checkbox
-                    checked={includeLeavers}
-                    onCheckedChange={(v) => setIncludeLeavers(Boolean(v))}
-                  />
-                  Include students who left
-                </label>
+              <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-6">
+                <p className="text-xs text-gray-500 dark:text-gray-400">
+                  Dues are counted as of{" "}
+                  <span className="font-medium">
+                    {new Date().toLocaleDateString("en-IN", {
+                      day: "numeric",
+                      month: "long",
+                      year: "numeric",
+                    })}
+                  </span>
+                  . Instalments that fall due later in the session are shown under
+                  Annual Fee but are not treated as arrears.
+                </p>
                 {!duesLoading && duesRows.length > 0 && (
-                  <div className="flex-1 min-w-[220px]">
-                    <Label className="text-xs font-medium">Search</Label>
-                    <div className="relative mt-1">
-                      <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400 dark:text-gray-500" />
-                      <Input
-                        placeholder="Search by name, admission no or father…"
-                        value={duesSearch}
-                        onChange={(e) => setDuesSearch(e.target.value)}
-                        className="pl-10"
-                      />
-                    </div>
-                  </div>
-                )}
-                {!duesLoading && duesRows.length > 0 && (
-                  <div className="ml-auto flex items-center gap-2 flex-wrap">
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
                     <Badge className="bg-red-100 dark:bg-red-950/30 text-red-700 dark:text-red-400 border-red-200">
                       Pending:{" "}
                       {new Intl.NumberFormat("en-IN", {
@@ -2907,12 +4467,49 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                   </div>
                 )}
               </div>
-
-              {duesLoading ? (
-                <div className="flex justify-center py-12">
-                  <Loader2 className="h-5 w-5 animate-spin text-navy-900 dark:text-white" />
+              <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3 mb-4">
+                <div className="w-full sm:w-auto">
+                  <Label className="text-xs font-medium">Class</Label>
+                  <ClassSelect
+                    classes={classesList}
+                    allLabel="All classes"
+                    value={duesClassId}
+                    onValueChange={setDuesClassId}
+                    className="mt-1 sm:w-56"
+                  />
                 </div>
-              ) : duesRows.length === 0 ? (
+                <label className="flex items-center gap-2 text-sm mt-1 sm:mt-5">
+                  <Checkbox
+                    checked={includeLeavers}
+                    onCheckedChange={(v) => setIncludeLeavers(Boolean(v))}
+                  />
+                  Include students who left
+                </label>
+                {!duesLoading && duesRows.length > 0 && (
+                  <div className="w-full sm:ml-auto sm:w-auto">
+                    <Label htmlFor="dues-search" className="text-xs font-medium">Search</Label>
+                    <SearchInput
+                      id="dues-search"
+                      className="mt-1"
+                      placeholder="Search students…"
+                      hint="Search by name, admission no or father…"
+                      value={duesSearch}
+                      onValueChange={setDuesSearch}
+                    />
+                  </div>
+                )}
+              </div>
+
+              <SkeletonHandoff
+                loading={duesLoading}
+                skeleton={
+                  <>
+                    <div className="mb-5 h-8 w-64 animate-pulse rounded-lg bg-gray-200 dark:bg-muted" />
+                    <TableSkeleton toolbar columns={8} />
+                  </>
+                }
+              >
+              {() => duesRows.length === 0 ? (
                 <p className="text-center py-12 text-gray-400 dark:text-gray-500 text-sm">
                   {duesClassId
                     ? `No ${includeLeavers ? "" : "active "}enrolments for this class in the current academic year.`
@@ -2920,7 +4517,11 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                 </p>
               ) : (
                 <Tabs
-                  value={duesTab === "clear-list" ? "clear-list" : "dues-list"}
+                  value={
+                    duesTab === "clear-list" || duesTab === "quarters"
+                      ? duesTab
+                      : "dues-list"
+                  }
                   onValueChange={(v) => v && setDuesTab(String(v))}
                 >
                   <TabsList>
@@ -2930,7 +4531,70 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                     <TabsTrigger value="clear-list">
                       No Dues ({duesSummary.clear.length})
                     </TabsTrigger>
+                    <TabsTrigger value="quarters">Quarter-wise</TabsTrigger>
                   </TabsList>
+                  <TabsContent value="quarters">
+                    <div className="mt-3 space-y-3">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div className="relative isolate inline-flex rounded-lg border p-0.5" role="group" aria-label="Count">
+                          <GlideIndicator
+                            activeKey={quarterBasis}
+                            className="rounded-[min(var(--radius-md),12px)] bg-primary"
+                          />
+                          {(
+                            [
+                              ["due", "Due till today"],
+                              ["session", "Whole session"],
+                            ] as const
+                          ).map(([value, label]) => (
+                            <Button
+                              key={value}
+                              size="sm"
+                              variant={quarterBasis === value ? "default" : "ghost"}
+                              className={quarterBasis === value ? "bg-transparent" : undefined}
+                              data-glide-active={quarterBasis === value || undefined}
+                              onClick={() => setQuarterBasis(value)}
+                              aria-pressed={quarterBasis === value}
+                            >
+                              {label}
+                            </Button>
+                          ))}
+                        </div>
+                        <label className="flex items-center gap-2 text-sm">
+                          <Checkbox
+                            checked={quarterOwingOnly}
+                            onCheckedChange={(v) => setQuarterOwingOnly(Boolean(v))}
+                          />
+                          Only students who owe
+                        </label>
+                        <p className="basis-full text-xs text-gray-500 dark:text-gray-400">
+                          {quarterBasis === "session"
+                            ? "Everything still unpaid for the session, by the quarter its instalment falls due in — including instalments not due yet."
+                            : "What has fallen due and is unpaid, by the quarter its instalment fell due in. The total is the Dues tab's figure."}{" "}
+                          Paid Ahead is money paid beyond its own instalment; it counts
+                          against the total.
+                        </p>
+                      </div>
+                      <QuarterTable
+                        rows={
+                          quarterOwingOnly
+                            ? filteredDuesRows.filter((r) =>
+                                quarterBasis === "session"
+                                  ? r.total_outstanding > 0.005
+                                  : r.dues > 0
+                              )
+                            : filteredDuesRows
+                        }
+                        basis={quarterBasis === "session" ? "session" : "due"}
+                        showClass={!duesClassId}
+                        emptyMessage={
+                          duesSearch.trim()
+                            ? "No students match your search."
+                            : "Nobody owes anything on this basis."
+                        }
+                      />
+                    </div>
+                  </TabsContent>
 
                   {(["dues-list", "clear-list"] as const).map((key) => (
                     <TabsContent value={key} key={key}>
@@ -2951,6 +4615,15 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                           }
                           showClass={!duesClassId}
                           showLeftOn={includeLeavers}
+                          onRemind={
+                            key === "dues-list"
+                              ? (row) =>
+                                  setReminderStudent({
+                                    id: row.student_id,
+                                    full_name: row.full_name,
+                                  })
+                              : undefined
+                          }
                           emptyMessage={
                             duesSearch.trim()
                               ? "No students match your search."
@@ -2964,6 +4637,7 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                   ))}
                 </Tabs>
               )}
+              </SkeletonHandoff>
             </CardContent>
           </Card>
         </div>
@@ -2995,25 +4669,19 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1">
                 <Label className="text-xs font-medium">Class</Label>
-                <NativeSelect
+                <ClassSelect
+                  classes={CLASS_NAMES}
                   value={structureForm.class_name}
-                  onChange={(e) =>
+                  onValueChange={(name) =>
                     setStructureForm({
                       ...structureForm,
-                      class_name: e.target.value,
-                      stream_id: STREAM_CLASSES.includes(e.target.value)
+                      class_name: name,
+                      stream_id: STREAM_CLASSES.includes(name)
                         ? structureForm.stream_id
                         : "",
                     })
                   }
-                  className="w-full"
-                >
-                  {CLASS_NAMES.map((cn) => (
-                    <option key={cn} value={cn}>
-                      {cn}
-                    </option>
-                  ))}
-                </NativeSelect>
+                />
               </div>
               <div className="space-y-1">
                 <Label className="text-xs font-medium">Fee Type</Label>
@@ -3276,53 +4944,150 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
             </div>
           </DialogHeader>
           <div className="space-y-3">
-            <div className="space-y-1">
-              <Label className="text-xs font-medium">Fee</Label>
-              <NativeSelect
-                value={newPayment.fee_target}
-                onChange={(e) => {
-                  // A scheduled instalment already says which period it
-                  // covers ("April, 2026"), so prefill Month from it rather
-                  // than making the clerk retype what the schedule states.
-                  const [kind, id] = e.target.value.split(":");
-                  const picked =
-                    kind === "fs"
-                      ? applicableFeeStructures.find((fs) => fs.id === id)
-                      : undefined;
-                  setNewPayment({
-                    ...newPayment,
-                    fee_target: e.target.value,
-                    month: picked?.month_label ?? newPayment.month,
-                  });
-                }}
-                className="w-full"
-              >
-                <option value="">Select fee</option>
-                {applicableFeeLines.map((line) => {
-                  const isTransport = line.kind === "transport_stop";
-                  const value = `${isTransport ? "stop" : "fs"}:${line.id}`;
-                  const amountText = new Intl.NumberFormat("en-IN", {
-                    style: "currency",
-                    currency: "INR",
-                    maximumFractionDigits: 0,
-                  }).format(line.amount);
-                  // Instalments of the same head are otherwise
-                  // indistinguishable in this list — name and due date are
-                  // what tells the 2nd instalment from the 3rd.
-                  const label = isTransport
-                    ? `Transport — ${line.stop_name} (${amountText})`
-                    : `${feeLineLabel(line)}${
-                        line.stream_id && streamById[line.stream_id]
-                          ? ` (${streamById[line.stream_id]})`
-                          : ""
-                      }${line.due_date ? ` · due ${line.due_date}` : ""} - ${amountText}`;
+            {/* What this payment is for: any mix of instalments and bus
+                months, on one receipt. The money clears the oldest due first;
+                only the last-due one can be part-paid. */}
+            <div className="space-y-1.5">
+              <Label className="text-xs font-medium">Fees being paid</Label>
+              {payableInstalments.length === 0 && !transportLine && (
+                <p className="text-xs text-gray-500 dark:text-gray-400">
+                  No fee is set up for this student&apos;s class yet.
+                </p>
+              )}
+              <div className="space-y-1">
+                {payableInstalments.map(({ line, row, remaining }) => {
+                  const on = newPayment.fs_ids.includes(line.id);
+                  const full = remaining <= 0.005;
                   return (
-                    <option key={value} value={value}>
-                      {label}
-                    </option>
+                    <label
+                      key={line.id}
+                      className={cn(
+                        "flex min-h-11 items-start gap-2.5 rounded-md border px-2.5 py-2 text-sm",
+                        full ? "opacity-60" : "cursor-pointer",
+                        on && "border-navy-900 dark:border-gold-500"
+                      )}
+                    >
+                      <Checkbox
+                        className="mt-0.5"
+                        checked={on}
+                        disabled={full}
+                        onCheckedChange={(v) => toggleInstalment(line.id, Boolean(v))}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block font-medium">
+                          {feeLineLabel(line)}
+                          {line.stream_id && streamById[line.stream_id]
+                            ? ` (${streamById[line.stream_id]})`
+                            : ""}
+                        </span>
+                        <span className="block text-xs text-gray-500 dark:text-gray-400">
+                          {[
+                            line.due_date ? `Due ${line.due_date}` : null,
+                            row?.quarter ? `Q${row.quarter}` : null,
+                            full ? "Paid" : `${inr(remaining)} to pay`,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </span>
+                      </span>
+                    </label>
                   );
                 })}
-              </NativeSelect>
+              </div>
+              {/* The student's bus fee, month by month. */}
+              {transportLine && (
+                <div className="space-y-1.5 pt-1">
+                  <p className="text-xs text-gray-600 dark:text-gray-300">
+                    Bus fee — {transportLine.stop_name} ({inr(transportLine.amount)} a month)
+                  </p>
+                  {visibleTransportMonths.length === 0 ? (
+                    <p className="text-xs text-gray-500 dark:text-gray-400">
+                      The session&apos;s dates aren&apos;t set, so its months can&apos;t be listed.
+                    </p>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5">
+                      {visibleTransportMonths.map((tm) => {
+                        const on = newPayment.months.includes(tm.month);
+                        return (
+                          <button
+                            key={tm.month}
+                            type="button"
+                            disabled={tm.state === "paid" || tm.state === "off"}
+                            onClick={() => toggleTransportMonth(tm.month)}
+                            title={TRANSPORT_MONTH_TITLE(tm)}
+                            aria-pressed={on}
+                            className={cn(
+                              "min-h-9 rounded-md border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed",
+                              on
+                                ? "border-navy-900 bg-navy-900 text-white dark:border-gold-500 dark:bg-gold-500 dark:text-navy-900"
+                                : TRANSPORT_MONTH_CLASS[tm.state]
+                            )}
+                          >
+                            {shortMonth(tm.month)}
+                            {tm.state === "paid" ? " ✓" : tm.state === "part" ? " · part" : ""}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {/* Paying ahead is allowed — a grey month is only "not yet
+                      due", and some families clear the whole year's bus fee
+                      in one go. Say so, and give them one click for it. */}
+                  {payableTransportMonths.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-gray-500 dark:text-gray-400">
+                      <span>
+                        Grey months are not yet due — tick them to take the bus fee in advance.
+                        No fee is charged for June.
+                      </span>
+                      {dueTransportMonths.length > 0 && (
+                        <button
+                          type="button"
+                          className="font-medium text-navy-900 underline-offset-2 hover:underline dark:text-gold-500"
+                          onClick={() => selectTransportMonths(dueTransportMonths.map((tm) => tm.month))}
+                        >
+                          Tick all due ({dueTransportMonths.length})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="font-medium text-navy-900 underline-offset-2 hover:underline dark:text-gold-500"
+                        onClick={() => selectTransportMonths(payableTransportMonths.map((tm) => tm.month))}
+                      >
+                        Tick rest of session ({payableTransportMonths.length})
+                      </button>
+                      {newPayment.months.length > 0 && (
+                        <button
+                          type="button"
+                          className="underline-offset-2 hover:underline"
+                          onClick={() => selectTransportMonths([])}
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+              {collectionPreview && (
+                <p
+                  className={cn(
+                    "text-[11px]",
+                    collectionPreview.ok
+                      ? "text-gray-500 dark:text-gray-400"
+                      : "text-amber-700 dark:text-amber-400"
+                  )}
+                >
+                  {collectionPreview.ok
+                    ? (() => {
+                        const labels = new Map(collectionItems.map((it) => [it.key, it.label]));
+                        const part = collectionPreview.slices.find((sl) => !sl.full);
+                        return `One receipt covering ${collectionPreview.slices.length} fee${
+                          collectionPreview.slices.length === 1 ? "" : "s"
+                        }${part ? ` — ${labels.get(part.key)} part-paid` : ""}.`;
+                      })()
+                    : collectionPreview.error}
+                </p>
+              )}
             </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1">
@@ -3330,7 +5095,7 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                 <Input
                   className="h-9"
                   type="number"
-                  placeholder="Enter amount"
+                  placeholder="Fills in from what is ticked"
                   value={newPayment.amount_paid}
                   onChange={(e) =>
                     setNewPayment({ ...newPayment, amount_paid: e.target.value })
@@ -3357,14 +5122,17 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                 </NativeSelect>
               </div>
             </div>
+            {/* The day the parent paid, not the day it was keyed in. */}
             <div className="space-y-1">
-              <Label className="text-xs font-medium">Month (optional)</Label>
+              <Label className="text-xs font-medium">Payment Date</Label>
               <Input
                 className="h-9"
-                type="month"
-                value={newPayment.month}
+                type="date"
+                required
+                max={todayISO()}
+                value={newPayment.payment_date}
                 onChange={(e) =>
-                  setNewPayment({ ...newPayment, month: e.target.value })
+                  setNewPayment({ ...newPayment, payment_date: e.target.value })
                 }
               />
             </div>
@@ -3372,158 +5140,158 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
             {/* Method-specific fields. Only what's relevant to the chosen
                 payment method is rendered, and the corresponding required
                 fields are validated server-side via feePaymentSchema. */}
-            {newPayment.payment_method === "cheque" && (
-              <div className="rounded-xl border border-gray-200 dark:border-border p-3 space-y-3">
-                <div className="text-xs font-medium text-gray-500 uppercase tracking-wide">
-                  Cheque details
-                </div>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="space-y-1">
-                    <Label className="text-xs">Cheque No.</Label>
-                    <Input
-                      className="h-9"
-                      placeholder="e.g. 412309"
-                      value={newPayment.cheque_number}
-                      onChange={(e) =>
-                        setNewPayment({ ...newPayment, cheque_number: e.target.value })
-                      }
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <Label className="text-xs">Cheque Date</Label>
-                    <Input
-                      className="h-9"
-                      type="date"
-                      value={newPayment.cheque_date}
-                      onChange={(e) =>
-                        setNewPayment({ ...newPayment, cheque_date: e.target.value })
-                      }
-                    />
-                  </div>
-                </div>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="space-y-1">
-                    <Label className="text-xs">Drawee Bank</Label>
-                    <Input
-                      className="h-9"
-                      placeholder="e.g. SBI"
-                      value={newPayment.bank_name}
-                      onChange={(e) =>
-                        setNewPayment({ ...newPayment, bank_name: e.target.value })
-                      }
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <Label className="text-xs">Payee Name (optional)</Label>
-                    <Input
-                      className="h-9"
-                      placeholder="As on cheque"
-                      value={newPayment.payer_name}
-                      onChange={(e) =>
-                        setNewPayment({ ...newPayment, payer_name: e.target.value })
-                      }
-                    />
-                  </div>
-                </div>
-              </div>
-            )}
+            <PaymentMethodFields
+              method={newPayment.payment_method}
+              value={newPayment}
+              onChange={(patch) => setNewPayment({ ...newPayment, ...patch })}
+              idPrefix="record"
+            />
 
-            {newPayment.payment_method === "bank_transfer" && (
-              <div className="rounded-xl border border-gray-200 dark:border-border p-3 space-y-3">
-                <div className="text-xs font-medium text-gray-500 uppercase tracking-wide">
-                  Bank transfer details
-                </div>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="space-y-1">
-                    <Label className="text-xs">Originating Bank</Label>
-                    <Input
-                      className="h-9"
-                      placeholder="e.g. HDFC"
-                      value={newPayment.bank_name}
-                      onChange={(e) =>
-                        setNewPayment({ ...newPayment, bank_name: e.target.value })
-                      }
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <Label className="text-xs">Payer Name (optional)</Label>
-                    <Input
-                      className="h-9"
-                      placeholder="As on transfer"
-                      value={newPayment.payer_name}
-                      onChange={(e) =>
-                        setNewPayment({ ...newPayment, payer_name: e.target.value })
-                      }
-                    />
-                  </div>
-                </div>
+            <ProgressButton
+              onClick={handleRecordPayment}
+              pending={paymentSubmitting}
+              pendingLabel="Recording…"
+              className="w-full h-10 rounded-xl font-medium bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900"
+            >
+              Record Payment
+            </ProgressButton>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Correct Payment — also serves the editor "request a correction" flow */}
+      <Dialog
+        open={correctPayment !== null}
+        onOpenChange={(open) => {
+          if (!open) setCorrectPayment(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>
+              {isEditor ? "Request a Correction" : "Correct Payment"}
+            </DialogTitle>
+          </DialogHeader>
+          {correctPayment && (
+            <div className="space-y-4 py-2">
+              <p className="text-xs text-gray-500 dark:text-gray-400">
+                {isEditor
+                  ? "Your correction goes to an admin, who sees the current entry and yours side by side. The payment stays as it is until it is approved."
+                  : `Fix how ${
+                      correctPayment.receipt_number
+                        ? `receipt ${correctPayment.receipt_number}`
+                        : "this payment"
+                    } was recorded. The change and your reason are kept in the fee audit log, and the receipt notes the correction.`}
+              </p>
+              <div className="rounded-md border bg-gray-50 dark:bg-muted/40 px-3 py-2 text-xs text-gray-600 dark:text-gray-300">
+                Currently:{" "}
+                <span className="font-medium capitalize">
+                  {correctPayment.payment_method === "historical_unknown"
+                    ? "Unknown (imported)"
+                    : correctPayment.payment_method.replace("_", " ")}
+                </span>
+                {" · "}
+                {correctPayment.payment_date ?? "no date"}
+                {correctPayment.bus_stop_id && (
+                  <> · For {formatFeeMonth(correctPayment.month) ?? "no month"}</>
+                )}
+                {" · "}
+                {new Intl.NumberFormat("en-IN", {
+                  style: "currency",
+                  currency: "INR",
+                  maximumFractionDigits: 0,
+                }).format(correctPayment.amount_paid)}
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1">
-                  <Label className="text-xs">Transaction Reference (UTR / NEFT)</Label>
+                  <Label className="text-xs font-medium">Payment Date</Label>
                   <Input
                     className="h-9"
-                    placeholder="e.g. SBIN0123456789"
-                    value={newPayment.transaction_ref}
+                    type="date"
+                    required
+                    max={todayISO()}
+                    value={correctForm.payment_date}
                     onChange={(e) =>
-                      setNewPayment({ ...newPayment, transaction_ref: e.target.value })
+                      setCorrectForm((f) => ({ ...f, payment_date: e.target.value }))
                     }
                   />
                 </div>
-              </div>
-            )}
-
-            {newPayment.payment_method === "online" && (
-              <div className="rounded-xl border border-gray-200 dark:border-border p-3 space-y-3">
-                <div className="text-xs font-medium text-gray-500 uppercase tracking-wide">
-                  Online payment details
-                </div>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="space-y-1">
-                    <Label className="text-xs">Provider</Label>
-                    <Input
-                      className="h-9"
-                      placeholder="PhonePe / GPay / Paytm / Razorpay"
-                      list="payment-providers"
-                      value={newPayment.payment_provider}
-                      onChange={(e) =>
-                        setNewPayment({ ...newPayment, payment_provider: e.target.value })
-                      }
-                    />
-                    <datalist id="payment-providers">
-                      <option value="PhonePe" />
-                      <option value="Google Pay" />
-                      <option value="Paytm" />
-                      <option value="BHIM" />
-                      <option value="Razorpay" />
-                      <option value="Other" />
-                    </datalist>
-                  </div>
-                  <div className="space-y-1">
-                    <Label className="text-xs">Transaction ID</Label>
-                    <Input
-                      className="h-9"
-                      placeholder="UPI / order id"
-                      value={newPayment.transaction_ref}
-                      onChange={(e) =>
-                        setNewPayment({ ...newPayment, transaction_ref: e.target.value })
-                      }
-                    />
-                  </div>
+                <div className="space-y-1">
+                  <Label className="text-xs font-medium">Payment Method</Label>
+                  <NativeSelect
+                    value={correctForm.payment_method}
+                    onChange={(e) =>
+                      setCorrectForm((f) => ({ ...f, payment_method: e.target.value }))
+                    }
+                    className="w-full"
+                  >
+                    {/* An imported entry keeps "unknown" until someone
+                        knows better; it is not one of the choices otherwise. */}
+                    {correctPayment.payment_method === "historical_unknown" && (
+                      <option value="historical_unknown">Unknown (imported)</option>
+                    )}
+                    {PAYMENT_METHODS.map((m) => (
+                      <option key={m} value={m}>
+                        {m.charAt(0).toUpperCase() + m.slice(1).replace("_", " ")}
+                      </option>
+                    ))}
+                  </NativeSelect>
                 </div>
               </div>
-            )}
-
+              {correctPayment.bus_stop_id && (
+                <div className="space-y-1">
+                  <Label className="text-xs font-medium">For Month</Label>
+                  <Input
+                    className="h-9"
+                    type="month"
+                    value={correctForm.month}
+                    onChange={(e) =>
+                      setCorrectForm((f) => ({ ...f, month: e.target.value }))
+                    }
+                  />
+                  <p className="text-[11px] text-gray-500 dark:text-gray-400">
+                    The month this bus fee was for. Moving it to a month that is
+                    already paid is refused.
+                  </p>
+                </div>
+              )}
+              <PaymentMethodFields
+                method={correctForm.payment_method}
+                value={correctForm}
+                onChange={(patch) => setCorrectForm((f) => ({ ...f, ...patch }))}
+                idPrefix="correct"
+              />
+              <div>
+                <Label className="text-sm font-medium">Reason</Label>
+                <textarea
+                  value={correctForm.reason}
+                  onChange={(e) =>
+                    setCorrectForm((f) => ({ ...f, reason: e.target.value }))
+                  }
+                  rows={3}
+                  placeholder="e.g. Recorded as cash, but the parent paid by cheque no. 412309…"
+                  className="mt-1 w-full rounded-md border border-gray-200 dark:border-border bg-white dark:bg-muted px-3 py-2 text-base md:text-sm focus:outline-none focus:ring-2 focus:ring-gold-500"
+                />
+                <p className="text-[10px] text-gray-500 mt-1">Min 5 chars.</p>
+              </div>
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <DialogClose render={<Button variant="outline" />}>Cancel</DialogClose>
             <Button
-              onClick={handleRecordPayment}
-              disabled={paymentSubmitting}
-              className="w-full h-10 rounded-xl font-medium bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900"
+              onClick={handleCorrectPayment}
+              disabled={correctSubmitting || userRole === null}
+              className="bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900"
             >
-              {paymentSubmitting ? (
+              {correctSubmitting ? (
                 <>
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  Recording...
+                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                  Saving...
                 </>
+              ) : isEditor ? (
+                "Submit Request"
               ) : (
-                "Record Payment"
+                "Save Correction"
               )}
             </Button>
           </div>
@@ -3535,13 +5303,13 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>
-              {isEditor ? "Request Refund" : "Refund Payment"}
+              {mustRequestRefund ? "Request Refund" : "Refund Payment"}
             </DialogTitle>
           </DialogHeader>
           <div className="space-y-4 py-4">
             <p className="text-xs text-gray-500 dark:text-gray-400">
-              {isEditor
-                ? "Editors can't refund directly — your request goes to an admin for review. They'll see the original payment and your reason side by side before approving."
+              {mustRequestRefund
+                ? "Only a super admin can refund. Your request goes to them for review — they'll see the original payment and your reason side by side. The payment and the student's dues stay as they are until it is approved."
                 : "One refund per payment. The amount can be partial (≤ original receipt) but cannot be split across multiple refund events."}
             </p>
             <div>
@@ -3576,59 +5344,146 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
               </p>
             </div>
           </div>
-          <div className="flex justify-end gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {!mustRequestRefund && (
+              <p className="mr-auto text-xs text-gray-500 dark:text-gray-400">
+                Press and hold to confirm
+              </p>
+            )}
             <DialogClose render={<Button variant="outline" />}>Cancel</DialogClose>
-            <Button
-              onClick={handleRefund}
-              disabled={refundSubmitting || userRole === null}
-              className="bg-amber-500 hover:bg-amber-600 text-white"
-            >
-              {refundSubmitting ? (
-                <>
-                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                  {isEditor ? "Filing request..." : "Refunding..."}
-                </>
-              ) : isEditor ? (
-                "Submit Refund Request"
-              ) : (
-                "Confirm Refund"
-              )}
-            </Button>
+            {mustRequestRefund ? (
+              <Button
+                onClick={handleRefund}
+                disabled={refundSubmitting || userRole === null || isSuperAdmin === null}
+                className="bg-amber-500 hover:bg-amber-600 text-white"
+              >
+                {refundSubmitting ? (
+                  <>
+                    <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                    Filing request...
+                  </>
+                ) : (
+                  "Submit Refund Request"
+                )}
+              </Button>
+            ) : (
+              <HoldButton
+                onConfirm={handleRefund}
+                disabled={refundSubmitting || userRole === null || isSuperAdmin === null}
+              >
+                {refundSubmitting ? "Refunding..." : "Confirm Refund"}
+              </HoldButton>
+            )}
           </div>
         </DialogContent>
       </Dialog>
 
       {/* Waiver Dialog (M9) */}
-      <Dialog open={waiverOpen} onOpenChange={setWaiverOpen}>
+      <FeeReminderDialog
+        student={reminderStudent}
+        onOpenChange={(open) => {
+          if (!open) setReminderStudent(null);
+        }}
+      />
+
+      <Dialog
+        open={waiverOpen}
+        onOpenChange={(open) => {
+          setWaiverOpen(open);
+          if (!open) setWaiverMode("single");
+        }}
+      >
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>Record Fee Waiver</DialogTitle>
           </DialogHeader>
           <div className="space-y-4 py-4">
-            <div>
-              <Label className="text-sm font-medium">Fee structure</Label>
-              <NativeSelect
-                value={waiverForm.fee_structure_id}
-                onChange={(e) =>
-                  setWaiverForm((p) => ({
-                    ...p,
-                    fee_structure_id: e.target.value,
-                  }))
-                }
-                className="mt-1 block w-full"
-              >
-                <option value="">Select…</option>
-                {applicableFeeStructures.map((fs) => (
-                  <option key={fs.id} value={fs.id}>
-                    {feeLineLabel(fs)} — ₹{fs.amount}
-                    {fs.frequency !== "one_time" ? ` / ${fs.frequency}` : ""}
-                    {fs.due_date ? ` · due ${fs.due_date}` : ""}
-                  </option>
-                ))}
-              </NativeSelect>
+            <div className="relative isolate inline-flex rounded-lg border p-0.5" role="group" aria-label="Apply to">
+              <GlideIndicator
+                activeKey={waiverMode}
+                className="rounded-[min(var(--radius-md),12px)] bg-primary"
+              />
+              {(
+                [
+                  ["single", "One instalment"],
+                  ["spread", "Spread across unpaid"],
+                ] as const
+              ).map(([value, label]) => (
+                <Button
+                  key={value}
+                  size="sm"
+                  variant={waiverMode === value ? "default" : "ghost"}
+                  className={waiverMode === value ? "bg-transparent" : undefined}
+                  data-glide-active={waiverMode === value || undefined}
+                  onClick={() => setWaiverMode(value)}
+                  aria-pressed={waiverMode === value}
+                >
+                  {label}
+                </Button>
+              ))}
             </div>
+            {waiverMode === "single" ? (
+              <div>
+                <Label className="text-sm font-medium">Fee structure</Label>
+                <NativeSelect
+                  value={waiverForm.fee_structure_id}
+                  onChange={(e) =>
+                    setWaiverForm((p) => ({
+                      ...p,
+                      fee_structure_id: e.target.value,
+                    }))
+                  }
+                  className="mt-1 block w-full"
+                >
+                  <option value="">Select…</option>
+                  {applicableFeeStructures.map((fs) => {
+                    // What the instalment still owes: a discount can't exceed
+                    // it, and a fully paid one can't take a discount at all.
+                    const row = ledgerRowByLine.get(fs.id)?.[0];
+                    const owed = row?.outstanding ?? null;
+                    const full = owed != null && owed <= 0.005;
+                    return (
+                      <option key={fs.id} value={fs.id} disabled={full}>
+                        {feeLineLabel(fs)} — ₹{fs.amount}
+                        {fs.frequency !== "one_time" ? ` / ${fs.frequency}` : ""}
+                        {fs.due_date ? ` · due ${fs.due_date}` : ""}
+                        {owed != null ? (full ? " · fully paid" : ` · ${inr(owed)} outstanding`) : ""}
+                      </option>
+                    );
+                  })}
+                </NativeSelect>
+              </div>
+            ) : (
+              <div className="rounded-md border bg-gray-50 dark:bg-muted/40 px-3 py-2 text-xs text-gray-600 dark:text-gray-300 space-y-1">
+                <p>
+                  The total is split across the instalments still unpaid, in
+                  proportion to what each owes.
+                </p>
+                {spreadPreview?.ok &&
+                  spreadPreview.slices.map((sl) => (
+                    <p key={sl.row.key} className="tabular-nums">
+                      {feeLineLabel(sl.row.line)}
+                      {sl.row.quarter ? ` (Q${sl.row.quarter})` : ""}:{" "}
+                      <span className="font-medium">{inr(sl.amount)}</span> of{" "}
+                      {inr(sl.row.outstanding)} outstanding
+                    </p>
+                  ))}
+                {spreadPreview && !spreadPreview.ok && (
+                  <p className="text-amber-700 dark:text-amber-400">{spreadPreview.error}</p>
+                )}
+                {spreadTargets.skipped.length > 0 && (
+                  <p>
+                    Not included — already discounted:{" "}
+                    {spreadTargets.skipped.map((r) => feeLineLabel(r.line)).join(", ")}. Change
+                    that discount from Payment History instead.
+                  </p>
+                )}
+              </div>
+            )}
             <div>
-              <Label className="text-sm font-medium">Waiver amount</Label>
+              <Label className="text-sm font-medium">
+                {waiverMode === "spread" ? "Total discount" : "Waiver amount"}
+              </Label>
               <Input
                 type="number"
                 step="0.01"
@@ -3655,32 +5510,34 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                 }
                 rows={3}
                 placeholder="e.g. Scholarship, principal-approved hardship…"
-                className="mt-1 w-full rounded-md border border-gray-200 dark:border-border bg-white dark:bg-muted px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gold-500"
+                className="mt-1 w-full rounded-md border border-gray-200 dark:border-border bg-white dark:bg-muted px-3 py-2 text-base md:text-sm focus:outline-none focus:ring-2 focus:ring-gold-500"
               />
               <p className="text-[10px] text-gray-500 mt-1">
                 Min 5 chars. Counts toward dues but is tagged as a waiver.
               </p>
             </div>
-            <div>
-              <Label className="text-sm font-medium">Month (optional)</Label>
-              <Input
-                type="month"
-                value={waiverForm.month}
-                onChange={(e) =>
-                  setWaiverForm((p) => ({ ...p, month: e.target.value }))
-                }
-                className="mt-1"
-              />
-              <p className="text-xs text-gray-400 mt-1">
-                Stored as YYYY-MM to match payment-month reporting.
-              </p>
-            </div>
+            {waiverMode === "single" && (
+              <div>
+                <Label className="text-sm font-medium">Month (optional)</Label>
+                <Input
+                  type="month"
+                  value={waiverForm.month}
+                  onChange={(e) =>
+                    setWaiverForm((p) => ({ ...p, month: e.target.value }))
+                  }
+                  className="mt-1"
+                />
+                <p className="text-xs text-gray-400 mt-1">
+                  Stored as YYYY-MM to match payment-month reporting.
+                </p>
+              </div>
+            )}
           </div>
           <div className="flex justify-end gap-2">
             <DialogClose render={<Button variant="outline" />}>Cancel</DialogClose>
             <Button
-              onClick={handleRecordWaiver}
-              disabled={waiverSubmitting}
+              onClick={waiverMode === "spread" ? handleSpreadWaiver : handleRecordWaiver}
+              disabled={waiverSubmitting || (waiverMode === "spread" && !spreadPreview?.ok)}
               className="bg-amber-500 hover:bg-amber-600 text-white"
             >
               {waiverSubmitting ? (
@@ -3688,8 +5545,86 @@ function AdminFeesContentInner({ section }: AdminFeesContentInnerProps) {
                   <Loader2 className="h-4 w-4 mr-2 animate-spin" />
                   Recording...
                 </>
+              ) : waiverMode === "spread" ? (
+                "Record Discounts"
               ) : (
                 "Record Waiver"
+              )}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Change or remove a recorded discount */}
+      <Dialog
+        open={discountEdit !== null}
+        onOpenChange={(open) => {
+          if (!open) setDiscountEdit(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{isEditor ? "Request a Discount Change" : "Change Discount"}</DialogTitle>
+          </DialogHeader>
+          {discountEdit && (
+            <div className="space-y-4 py-2">
+              <p className="text-xs text-gray-500 dark:text-gray-400">
+                {discountEdit.fee_structure ? feeLineLabel(discountEdit.fee_structure) : "Discount"}
+                {" · currently "}
+                <span className="font-medium">{inr(Number(discountEdit.waiver_amount ?? 0))}</span>
+                {discountEdit.waiver_reason ? ` — ${discountEdit.waiver_reason}` : ""}
+                {isEditor
+                  ? ". Your request goes to an admin; the discount stays as it is until it is approved."
+                  : ". The change and your reason are kept in the fee audit log."}
+              </p>
+              <div>
+                <Label className="text-sm font-medium">New amount</Label>
+                <Input
+                  type="number"
+                  step="0.01"
+                  min={0}
+                  value={discountEditForm.amount}
+                  onChange={(e) => setDiscountEditForm((f) => ({ ...f, amount: e.target.value }))}
+                  className="mt-1"
+                />
+                <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-1">
+                  Up to what the instalment still owes, counting everything but this discount.
+                </p>
+              </div>
+              <div>
+                <Label className="text-sm font-medium">Reason</Label>
+                <textarea
+                  value={discountEditForm.reason}
+                  onChange={(e) => setDiscountEditForm((f) => ({ ...f, reason: e.target.value }))}
+                  rows={3}
+                  placeholder="e.g. Sibling concession revised by the Principal…"
+                  className="mt-1 w-full rounded-md border border-gray-200 dark:border-border bg-white dark:bg-muted px-3 py-2 text-base md:text-sm focus:outline-none focus:ring-2 focus:ring-gold-500"
+                />
+                <p className="text-[10px] text-gray-500 mt-1">Min 5 chars.</p>
+              </div>
+            </div>
+          )}
+          <div className="flex flex-wrap justify-end gap-2">
+            <DialogClose render={<Button variant="outline" />}>Cancel</DialogClose>
+            <Button
+              variant="outline"
+              onClick={() => submitDiscountEdit(true)}
+              disabled={discountEditSubmitting || userRole === null}
+              className="border-red-300 text-red-700 hover:bg-red-50 dark:border-red-700 dark:text-red-300 dark:hover:bg-red-900/20"
+            >
+              {isEditor ? "Request removal" : "Remove discount"}
+            </Button>
+            <Button
+              onClick={() => submitDiscountEdit(false)}
+              disabled={discountEditSubmitting || userRole === null}
+              className="bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900"
+            >
+              {discountEditSubmitting ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : isEditor ? (
+                "Request change"
+              ) : (
+                "Save"
               )}
             </Button>
           </div>

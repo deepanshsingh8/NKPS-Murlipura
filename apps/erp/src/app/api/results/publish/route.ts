@@ -72,13 +72,15 @@ export async function POST(request: Request) {
   // Reuses the existing `publish_results` / `unpublish_results` event types —
   // this IS that event, now covering both row sets. No new CHECK value, so no
   // migration; the note carries the breakdown.
-  await admin.from("publish_events").insert({
+  const { error: auditErr } = await admin.from("publish_events").insert({
     event_type: is_published ? "publish_results" : "unpublish_results",
     class_id,
     exam_type_id,
     actor_id: user.id,
     note: `Affected ${affected} result rows, ${nonScholasticAffected} co-scholastic rows`,
   });
+  // Already done at this point; only the history entry is missing.
+  if (auditErr) console.error("[results.publish] publish_events:", auditErr);
 
   return NextResponse.json({
     success: true,

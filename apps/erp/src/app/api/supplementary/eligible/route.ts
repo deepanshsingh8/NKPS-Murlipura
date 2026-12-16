@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@nkps/shared/lib/supabase/server";
+import { editorReader } from "@/lib/editor-reader";
 import { buildSupplementaryEligible } from "@/lib/supplementary";
 
 // GET /api/supplementary/eligible?class_id=&exam_type_id=
@@ -45,7 +46,11 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const data = await buildSupplementaryEligible(supabase, classId, examTypeId);
+  const data = await buildSupplementaryEligible(
+    await editorReader(supabase, user.id, "supplementary_exams"),
+    classId,
+    examTypeId
+  );
   if (!data) {
     return NextResponse.json(
       { error: "Class or exam type not found" },

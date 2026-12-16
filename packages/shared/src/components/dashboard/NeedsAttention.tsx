@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { ArrowRight, CheckCircle2, type LucideIcon } from "lucide-react";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import { cn } from "@nkps/shared/lib/utils";
 
 // The queues someone has to clear, pulled above the fold.
@@ -30,20 +31,27 @@ export function NeedsAttention({
   items: AttentionItem[];
   loading: boolean;
 }) {
-  const live = items.filter((i) => i.count > 0);
+  return (
+    <SkeletonHandoff
+      loading={loading}
+      skeleton={
+        <div className="space-y-2">
+          {[0, 1].map((i) => (
+            <div
+              key={i}
+              className="h-16 animate-pulse rounded-xl border border-gray-200/80 bg-white dark:border-border dark:bg-card"
+            />
+          ))}
+        </div>
+      }
+    >
+      <AttentionRows items={items} />
+    </SkeletonHandoff>
+  );
+}
 
-  if (loading) {
-    return (
-      <div className="space-y-2">
-        {[0, 1].map((i) => (
-          <div
-            key={i}
-            className="h-16 animate-pulse rounded-xl border border-gray-200/80 bg-white dark:border-border dark:bg-card"
-          />
-        ))}
-      </div>
-    );
-  }
+function AttentionRows({ items }: { items: AttentionItem[] }) {
+  const live = items.filter((i) => i.count > 0);
 
   // Nothing outstanding is worth saying out loud — an empty space reads as a
   // section that failed to load.

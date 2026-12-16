@@ -5,10 +5,9 @@ import { resultMasterSubjectsPutSchema } from "@nkps/shared/lib/validations";
 type RouteContext = { params: Promise<{ id: string }> };
 
 // PUT /api/result-masters/[id]/subjects
-// Wholesale replace the subjects list. Supabase JS has no native transactions;
-// we stage the insert rows first, delete the old, then insert. If insert fails
-// we surface a clear error — the master is left subject-less (caller should
-// retry). This matches grade_scales band-replacement semantics.
+// Wholesale replace the subjects list. The new list is written first and the
+// subjects no longer on it are removed after, so a failure part way through
+// never leaves the class with no subjects (and so no final result).
 export async function PUT(request: NextRequest, context: RouteContext) {
   const admin = await verifyAdmin();
   if (!admin) {
@@ -62,38 +61,41 @@ export async function PUT(request: NextRequest, context: RouteContext) {
     sort_order: s.sort_order,
   }));
 
-  // Delete-then-insert. If insert fails we return the error; the master is
-  // left with no subjects until the caller retries.
-  const { error: delErr } = await admin
+  let saved: Array<Record<string, unknown>> = [];
+  if (rows.length > 0) {
+    const { data, error: saveErr } = await admin
+      .from("result_master_subjects")
+      .upsert(rows, { onConflict: "result_master_id,subject_id" })
+      .select(
+        "id, result_master_id, subject_id, role, pass_mark_value_override, sort_order, created_at"
+      )
+      .order("sort_order", { ascending: true });
+    if (saveErr) {
+      console.error("[result-master-subjects.PUT] save:", saveErr);
+      return NextResponse.json({ error: "Failed to update subjects" }, { status: 500 });
+    }
+    saved = data ?? [];
+  }
+
+  let removed = admin
     .from("result_master_subjects")
     .delete()
     .eq("result_master_id", id);
+  if (rows.length > 0) {
+    removed = removed.not(
+      "subject_id",
+      "in",
+      `(${rows.map((r) => r.subject_id).join(",")})`
+    );
+  }
+  const { error: delErr } = await removed;
   if (delErr) {
-    console.error("[result-master-subjects.PUT] delete:", delErr);
-    return NextResponse.json({ error: "Failed to update subjects" }, { status: 500 });
-  }
-
-  if (rows.length === 0) {
-    return NextResponse.json({ data: [] });
-  }
-
-  const { data: inserted, error: insErr } = await admin
-    .from("result_master_subjects")
-    .insert(rows)
-    .select(
-      "id, result_master_id, subject_id, role, pass_mark_value_override, sort_order, created_at"
-    )
-    .order("sort_order", { ascending: true });
-  if (insErr) {
-    console.error("[result-master-subjects.PUT] insert after delete:", insErr);
+    console.error("[result-master-subjects.PUT] remove dropped:", delErr);
     return NextResponse.json(
-      {
-        error: "Subjects insert failed after delete; master is now subject-less.",
-        code: "SUBJECTS_INSERT_FAILED",
-      },
+      { error: "The list was saved, but subjects you removed are still on it. Save again." },
       { status: 500 }
     );
   }
 
-  return NextResponse.json({ data: inserted ?? [] });
+  return NextResponse.json({ data: saved });
 }

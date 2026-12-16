@@ -1,3 +1,4 @@
+import { YEAR_ROSTER_STATUSES } from "@/lib/class-roster";
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@nkps/shared/lib/supabase/server";
 import { contentDispositionAttachment, csvEscape } from "@nkps/shared/lib/utils";
@@ -71,11 +72,20 @@ export async function GET(request: NextRequest) {
     );
   }
 
+  // Same maximum the marks are saved against (a class can have its own).
+  const { data: config } = await supabase
+    .from("class_exam_configs")
+    .select("max_marks_override")
+    .eq("class_id", classId)
+    .eq("exam_type_id", examTypeId)
+    .maybeSingle();
+  const maxMarks = config?.max_marks_override ?? exam.max_marks;
+
   const { data: enrollments } = await supabase
     .from("student_enrollments")
     .select("student_id, roll_number, students(full_name, admission_no)")
     .eq("class_id", classId)
-    .eq("status", "active")
+    .in("status", YEAR_ROSTER_STATUSES)
     .order("roll_number", { ascending: true });
 
   const enrolled = (enrollments ?? []).map((e) => ({
@@ -127,7 +137,7 @@ export async function GET(request: NextRequest) {
         csvEscape(s.roll_number),
         csvEscape(s.full_name),
         csvEscape(existing?.marks_obtained ?? ""),
-        csvEscape(existing?.max_marks ?? exam.max_marks),
+        csvEscape(existing?.max_marks ?? maxMarks),
         csvEscape(existing?.grade ?? ""),
       ].join(",")
     );

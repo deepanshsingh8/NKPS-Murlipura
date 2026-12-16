@@ -3,9 +3,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { Button } from "@nkps/shared/components/ui/button";
+import { HoldButton } from "@nkps/shared/components/ui/hold-button";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { Switch } from "@nkps/shared/components/ui/switch";
+import { TableSkeleton } from "@/components/admin/TableSkeleton";
 import { Input } from "@nkps/shared/components/ui/input";
 import { Label } from "@nkps/shared/components/ui/label";
-import { Checkbox } from "@nkps/shared/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -40,11 +43,12 @@ import { AcademicSessionPicker } from "@nkps/shared/components/AcademicSessionPi
 import { useAcademicSession } from "@nkps/shared/lib/hooks/use-academic-session";
 import { useUrlState } from "@nkps/shared/lib/hooks/use-url-state";
 import { toast } from "sonner";
+import { todayISO } from "@nkps/shared/lib/date";
+import { TransportHistoryPanel } from "./TransportHistoryPanel";
 import {
   Loader2,
   Bus as BusIcon,
-  Search,
-  Pencil,
+    Pencil,
   Trash2,
   X,
   Sparkles,
@@ -59,6 +63,9 @@ import type {
   BusRouteStop,
   TransportDirection,
 } from "@nkps/shared/types";
+import { SearchInput } from "@nkps/shared/components/ui/search-input";
+import { classSortIndex } from "@nkps/shared/lib/constants";
+import { ClassSelect } from "@/components/ClassSelect";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -266,6 +273,12 @@ export default function StudentTransportAssignmentsPage() {
   const [overrideFee, setOverrideFee] = useState<string>("");
   const [pickupAddress, setPickupAddress] = useState<string>("");
   const [errors, setErrors] = useState<{ stop?: string; override?: string }>({});
+  // When a change takes effect (migration 140). The bus fee is priced month
+  // by month at the arrangement in force, so a change needs its date — the
+  // screen used to overwrite the assignment with none, which priced a new
+  // stop back to April and erased a dropped student's months ridden.
+  const [effectiveFrom, setEffectiveFrom] = useState<string>("");
+  const [removeEffectiveFrom, setRemoveEffectiveFrom] = useState<string>("");
 
   // Stop assignments and stop fees are both year-scoped, so which session is
   // on screen decides what this page means.
@@ -363,15 +376,15 @@ export default function StudentTransportAssignmentsPage() {
 
   // Class filter options derived from the loaded enrollments.
   const classOptions = useMemo(() => {
-    const m = new Map<string, string>();
+    const byId = new Map<string, NonNullable<EnrollmentRow["classes"]>>();
     enrollments.forEach((e) => {
-      if (e.classes) {
-        m.set(e.class_id, classLabel(e.classes));
-      }
+      if (e.classes) byId.set(e.class_id, e.classes);
     });
-    return Array.from(m.entries())
-      .map(([value, label]) => ({ value, label }))
-      .sort((a, b) => a.label.localeCompare(b.label));
+    return Array.from(byId, ([id, c]) => ({ id, ...c })).sort(
+      (a, b) =>
+        classSortIndex(a.name) - classSortIndex(b.name) ||
+        a.section.localeCompare(b.section)
+    );
   }, [enrollments]);
 
   const filteredEnrollments = useMemo(() => {
@@ -569,8 +582,20 @@ export default function StudentTransportAssignmentsPage() {
   // Dialog handlers
   // -------------------------------------------------------------------------
 
+  // Today, kept inside the session on screen (a past session's change is
+  // dated within it).
+  const defaultEffectiveDate = useCallback(() => {
+    const today = todayISO();
+    const start = activeYear?.start_date?.slice(0, 10) ?? null;
+    const end = activeYear?.end_date?.slice(0, 10) ?? null;
+    if (start && today < start) return start;
+    if (end && today > end) return end;
+    return today;
+  }, [activeYear]);
+
   const openEdit = (row: EnrollmentRow) => {
     setEditing(row);
+    setEffectiveFrom(defaultEffectiveDate());
     setHasTransport(row.has_transport);
     setBusStopId(row.bus_stop_id ?? "");
     setBusId(row.bus_id ?? "");
@@ -620,19 +645,22 @@ export default function StudentTransportAssignmentsPage() {
     if (!removing) return;
     setRemoveSubmitting(true);
 
-    const result = await adminApi({
-      action: "update",
-      table: "student_enrollments",
-      data: {
+    // Off the bus from a date: the months before it stay billed.
+    const res = await adminFetch(`/api/transport/assignments/${removing.id}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: "change",
+        effective_from: removeEffectiveFrom || defaultEffectiveDate(),
         has_transport: false,
-        bus_stop_id: null,
-        bus_id: null,
         transport_direction: "both",
-        transport_fee_override: null,
         pickup_address: null,
-      },
-      match: { column: "id", value: removing.id },
+      }),
     });
+    const body = await res.json().catch(() => ({}));
+    const result = res.ok
+      ? { success: true as const, error: undefined, warning: body.warning as string | undefined }
+      : { success: false as const, error: (body.error as string) ?? undefined, warning: undefined };
 
     if (!result.success) {
       toast.error(result.error || "Failed to remove transport assignment");
@@ -640,6 +668,7 @@ export default function StudentTransportAssignmentsPage() {
       toast.success(
         `${removing.students?.full_name ?? "Student"} removed from transport`
       );
+      if (result.warning) toast.warning(result.warning, { duration: 10000 });
       setRemoving(null);
       await fetchData();
     }
@@ -670,40 +699,42 @@ export default function StudentTransportAssignmentsPage() {
 
     setSubmitting(true);
 
-    let data: Record<string, unknown>;
-    if (!hasTransport) {
-      // Clearing transport — reset all dependent fields so DB checks pass.
-      data = {
-        has_transport: false,
-        bus_stop_id: null,
-        bus_id: null,
-        transport_direction: "both",
-        transport_fee_override: null,
-        pickup_address: pickupAddress.trim() || null,
-      };
-    } else {
-      data = {
-        has_transport: true,
-        bus_stop_id: busStopId,
-        bus_id: busId || null,
-        transport_direction: direction,
-        transport_fee_override:
-          direction === "both" ? null : Number(overrideFee),
-        pickup_address: pickupAddress.trim() || null,
-      };
-    }
-
-    const result = await adminApi({
-      action: "update",
-      table: "student_enrollments",
-      data,
-      match: { column: "id", value: editing.id },
+    // Saved as the assignment from `effectiveFrom`: the transport history
+    // keeps the old one for the months before it.
+    const res = await adminFetch(`/api/transport/assignments/${editing.id}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(
+        hasTransport
+          ? {
+              kind: "change",
+              effective_from: effectiveFrom || defaultEffectiveDate(),
+              has_transport: true,
+              bus_stop_id: busStopId,
+              bus_id: busId || null,
+              transport_direction: direction,
+              transport_fee_override: direction === "both" ? null : Number(overrideFee),
+              pickup_address: pickupAddress.trim() || null,
+            }
+          : {
+              kind: "change",
+              effective_from: effectiveFrom || defaultEffectiveDate(),
+              has_transport: false,
+              transport_direction: "both",
+              pickup_address: pickupAddress.trim() || null,
+            }
+      ),
     });
+    const body = await res.json().catch(() => ({}));
+    const result = res.ok
+      ? { success: true as const, error: undefined, warning: body.warning as string | undefined }
+      : { success: false as const, error: (body.error as string) ?? undefined, warning: undefined };
 
     if (!result.success) {
       toast.error(result.error || "Failed to save transport assignment");
     } else {
       toast.success("Transport assignment saved");
+      if (result.warning) toast.warning(result.warning, { duration: 10000 });
       setDialogOpen(false);
       setEditing(null);
       await fetchData();
@@ -736,36 +767,11 @@ export default function StudentTransportAssignmentsPage() {
 
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center mb-4">
         <div className="w-full sm:w-56">
-          <Select
-            value={classFilter}
-            items={[
-              { value: "all", label: "All classes" },
-              ...classOptions,
-            ]}
-            onValueChange={(val) => val && setClassFilter(val)}
-          >
-            <SelectTrigger className="w-full">
-              <SelectValue placeholder="Filter by class" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all" label="All classes">
-                All classes
-              </SelectItem>
-              {classOptions.map((c) => (
-                <SelectItem key={c.value} value={c.value} label={c.label}>
-                  {c.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-        <div className="relative w-full sm:max-w-sm">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" />
-          <Input
-            placeholder="Search by name or admission no..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="pl-9"
+          <ClassSelect
+            classes={classOptions}
+            allLabel="All classes"
+            value={classFilter === "all" ? "" : classFilter}
+            onValueChange={(id) => setClassFilter(id || "all")}
           />
         </div>
         {/* The one filter this page is opened for, as a button rather than
@@ -777,8 +783,8 @@ export default function StudentTransportAssignmentsPage() {
             onClick={toggleNeedsBus}
             className={
               needsBusFilterOn
-                ? "bg-amber-500 hover:bg-amber-600 text-white sm:ml-auto"
-                : "border-amber-300 text-amber-700 hover:bg-amber-50 dark:border-amber-900/50 dark:text-amber-400 dark:hover:bg-amber-950/30 sm:ml-auto"
+                ? "bg-amber-500 hover:bg-amber-600 text-white"
+                : "border-amber-300 text-amber-700 hover:bg-amber-50 dark:border-amber-900/50 dark:text-amber-400 dark:hover:bg-amber-950/30"
             }
           >
             <BusIcon className="h-4 w-4 mr-2" />
@@ -786,14 +792,18 @@ export default function StudentTransportAssignmentsPage() {
             {needsBusFilterOn && <X className="h-3.5 w-3.5 ml-2" />}
           </Button>
         )}
+        <SearchInput
+          className="sm:ml-auto"
+          placeholder="Search students…"
+          hint="Search by name or admission no…"
+          value={search}
+          onValueChange={setSearch}
+        />
       </div>
 
       <div className="erp-table-container p-4 sm:p-6">
-        {loading ? (
-          <div className="flex justify-center py-12">
-            <Loader2 className="h-6 w-6 animate-spin text-gray-400 dark:text-gray-500" />
-          </div>
-        ) : filteredEnrollments.length === 0 ? (
+        <SkeletonHandoff loading={loading} skeleton={<TableSkeleton toolbar columns={9} />}>
+        {() => filteredEnrollments.length === 0 ? (
           <p className="text-center py-12 text-gray-500 dark:text-gray-400">
             {enrollments.length === 0
               ? "No enrollments found for the active academic year."
@@ -934,7 +944,10 @@ export default function StudentTransportAssignmentsPage() {
                             <Button
                               variant="ghost"
                               size="icon-sm"
-                              onClick={() => setRemoving(row)}
+                              onClick={() => {
+                                setRemoveEffectiveFrom(defaultEffectiveDate());
+                                setRemoving(row);
+                              }}
                               aria-label="Remove transport assignment"
                               title="Remove from transport"
                               className="text-red-500 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/30"
@@ -951,6 +964,7 @@ export default function StudentTransportAssignmentsPage() {
               </Table>
           </>
         )}
+        </SkeletonHandoff>
       </div>
 
       {/* Edit Assignment Dialog */}
@@ -974,10 +988,10 @@ export default function StudentTransportAssignmentsPage() {
           <form onSubmit={handleSubmit} className="space-y-3">
             {/* Has transport toggle */}
             <label className="flex items-center gap-2.5 cursor-pointer select-none">
-              <Checkbox
+              <Switch
                 checked={hasTransport}
                 onCheckedChange={(checked) => {
-                  setHasTransport(checked === true);
+                  setHasTransport(checked);
                   setErrors({});
                 }}
               />
@@ -985,6 +999,24 @@ export default function StudentTransportAssignmentsPage() {
                 Uses school transport
               </span>
             </label>
+
+            {/* The bus fee is charged month by month at the arrangement in
+                force, so a change needs the date it takes effect. */}
+            <div className="space-y-1">
+              <Label className="text-xs font-medium">Change takes effect from</Label>
+              <Input
+                type="date"
+                value={effectiveFrom}
+                min={activeYear?.start_date?.slice(0, 10)}
+                max={activeYear?.end_date?.slice(0, 10)}
+                onChange={(e) => setEffectiveFrom(e.target.value)}
+              />
+              <p className="text-[11px] text-gray-500 dark:text-gray-400">
+                The new bus fee is charged from this month; earlier months keep the
+                old arrangement. Pick an earlier date for a change that already
+                happened.
+              </p>
+            </div>
 
             {hasTransport && (
               <div className="space-y-3 rounded-lg border border-gray-200 dark:border-gray-700 p-3">
@@ -1169,6 +1201,17 @@ export default function StudentTransportAssignmentsPage() {
               </div>
             )}
 
+            {editing && (
+              <TransportHistoryPanel
+                key={editing.id}
+                enrollmentId={editing.id}
+                stops={stops.map((st) => ({ id: st.id, name: st.name }))}
+                sessionStart={activeYear?.start_date?.slice(0, 10) ?? null}
+                sessionEnd={activeYear?.end_date?.slice(0, 10) ?? null}
+                onChanged={() => void fetchData()}
+              />
+            )}
+
             <DialogFooter>
               <Button
                 type="button"
@@ -1244,12 +1287,20 @@ export default function StudentTransportAssignmentsPage() {
                 </div>
               </dl>
 
-              {/* The transport charge is derived from these columns, not
-                  stored as ledger rows, so clearing them drops the charge for
-                  the whole year — including months already ridden. Payments
-                  already receipted are untouched. Worth saying plainly: it is
-                  the difference between "stop billing them" and "write off
-                  what they owe", and the office cannot see it otherwise. */}
+              <div className="space-y-1">
+                <Label className="text-xs font-medium">Off the bus from</Label>
+                <Input
+                  type="date"
+                  value={removeEffectiveFrom}
+                  min={activeYear?.start_date?.slice(0, 10)}
+                  max={activeYear?.end_date?.slice(0, 10)}
+                  onChange={(e) => setRemoveEffectiveFrom(e.target.value)}
+                />
+              </div>
+
+              {/* Before migration 140 this cleared the bus fee for the whole
+                  year, months already ridden included. It is now recorded
+                  from a date, and the months before it stay billed. */}
               <div className="flex gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/20 dark:text-amber-200">
                 <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" />
                 <div className="space-y-1">
@@ -1262,11 +1313,9 @@ export default function StudentTransportAssignmentsPage() {
                     .
                   </p>
                   <p>
-                    Transport fees are calculated from this assignment, so any{" "}
-                    <span className="font-semibold">unpaid</span> transport
-                    charge for {activeYear?.name ?? "this year"} also
-                    disappears from their dues. Transport payments already
-                    recorded are kept.
+                    No bus fee is charged from the month above. The months they
+                    rode before it stay billed — anything unpaid for them is
+                    still due — and transport payments already recorded are kept.
                   </p>
                 </div>
               </div>
@@ -1287,17 +1336,12 @@ export default function StudentTransportAssignmentsPage() {
             >
               Cancel
             </Button>
-            <Button
-              type="button"
-              onClick={handleRemove}
-              disabled={removeSubmitting}
-              className="bg-red-600 text-white hover:bg-red-700"
-            >
+            <HoldButton onConfirm={handleRemove} disabled={removeSubmitting}>
               {removeSubmitting && (
-                <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                <Loader2 className="mr-2 inline h-4 w-4 animate-spin" />
               )}
               Remove from transport
-            </Button>
+            </HoldButton>
           </DialogFooter>
         </DialogContent>
       </Dialog>

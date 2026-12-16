@@ -1,12 +1,13 @@
 "use client";
 
 import * as React from "react";
-import { Download, Loader2 } from "lucide-react";
+import { Download } from "lucide-react";
 import { toast } from "sonner";
 
 import { cn } from "@nkps/shared/lib/utils";
 import { adminFetch } from "@nkps/shared/lib/admin-api";
 import { Button } from "@nkps/shared/components/ui/button";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
 import { Checkbox } from "@nkps/shared/components/ui/checkbox";
 import {
   Dialog,
@@ -472,14 +473,15 @@ export function TableExportButton<T>({
           <span className="truncate text-xs text-gray-500 dark:text-gray-400">
             {resolvedName}.{format}
           </span>
-          <Button onClick={handleDownload} disabled={busy || !!disabledReason}>
-            {busy ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Download className="h-4 w-4" />
-            )}
+          <ProgressButton
+            onClick={handleDownload}
+            pending={busy}
+            pendingLabel={`Preparing ${FORMAT_LABELS[format]}…`}
+            disabled={!!disabledReason}
+          >
+            <Download className="h-4 w-4" />
             Download
-          </Button>
+          </ProgressButton>
         </DialogFooter>
       </DialogContent>
     </Dialog>

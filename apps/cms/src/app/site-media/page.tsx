@@ -28,6 +28,10 @@ import {
   DialogFooter,
 } from "@nkps/shared/components/ui/dialog";
 import { Badge } from "@nkps/shared/components/ui/badge";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { Switch } from "@nkps/shared/components/ui/switch";
 import { FileDropZone } from "@nkps/shared/components/FileDropZone";
 import { ImageCropper } from "@nkps/shared/components/ImageCropper";
 import { cn } from "@nkps/shared/lib/utils";
@@ -496,6 +500,13 @@ function SlotCard({
   };
 
   const handleReset = async () => {
+    const ok = await confirmAction({
+      title: `Reset "${item.label}" to the default image?`,
+      description: "The custom image will be deleted. This cannot be undone.",
+      confirmLabel: "Reset image",
+    });
+    if (!ok) return;
+
     setResetting(true);
     try {
       const res = await adminPatch("/api/site-media", {
@@ -549,20 +560,17 @@ function SlotCard({
                 e.target.value = "";
               }}
             />
-            <Button
+            <ProgressButton
               size="sm"
               variant="outline"
               className="text-xs"
-              disabled={uploading}
+              pending={uploading}
+              pendingLabel="Uploading…"
               onClick={() => fileRef.current?.click()}
             >
-              {uploading ? (
-                <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-              ) : (
-                <Upload className="h-3.5 w-3.5 mr-1.5" />
-              )}
+              <Upload className="h-3.5 w-3.5 mr-1.5" />
               Replace
-            </Button>
+            </ProgressButton>
 
             {isCustomized && (
               <Button
@@ -626,7 +634,7 @@ function SectionCardItem({
   return (
     <div
       className={cn(
-        "flex items-center gap-3 p-3 rounded-xl border shadow-sm transition-all",
+        "flex flex-wrap items-center gap-x-3 gap-y-1 p-3 sm:flex-nowrap rounded-xl border shadow-sm transition-all",
         card.is_active
           ? "bg-white dark:bg-card border-gray-200 dark:border-border"
           : "bg-gray-50 dark:bg-card/50 border-gray-200 dark:border-border opacity-60"
@@ -649,8 +657,9 @@ function SectionCardItem({
         </div>
       )}
 
-      {/* Info */}
-      <div className="flex-1 min-w-0">
+      {/* Info. On a phone the controls drop to their own line, or the title
+          is squeezed to a letter. 60px is the thumbnail and its gap. */}
+      <div className="min-w-0 grow basis-[calc(100%-60px)] sm:basis-0">
         <div className="flex items-center gap-2">
           <p className="font-medium text-navy-900 dark:text-white text-xs truncate">
             {getCardPrimaryText(card)}
@@ -670,10 +679,16 @@ function SectionCardItem({
       </div>
 
       {/* Actions */}
-      <div className="flex items-center gap-0.5 shrink-0">
-        <Button variant="ghost" size="sm" className="h-7 w-7 p-0 text-gray-400 hover:text-navy-900" onClick={onToggle} title={card.is_active ? "Deactivate" : "Activate"}>
-          <Check className={cn("h-3.5 w-3.5", card.is_active ? "text-green-500" : "text-gray-300")} />
-        </Button>
+      <div className="ml-auto flex items-center gap-0.5 shrink-0">
+        {/* Moves only once the save lands, so cancelling the last-active-card
+            prompt leaves it where it was. */}
+        <Switch
+          className="mr-2 h-6 w-10"
+          checked={card.is_active}
+          onCheckedChange={onToggle}
+          aria-label={`Show card: ${getCardPrimaryText(card)}`}
+          title={card.is_active ? "Deactivate" : "Activate"}
+        />
         <Button variant="ghost" size="sm" className="h-7 w-7 p-0 text-gray-400 hover:text-blue-600" onClick={onEdit} title="Edit">
           <Pencil className="h-3.5 w-3.5" />
         </Button>
@@ -697,6 +712,54 @@ function SectionCardItem({
           </Button>
         )}
       </div>
+    </div>
+  );
+}
+
+/* ─── Loading skeleton ─── */
+
+function SiteMediaSkeleton() {
+  return (
+    <div className="animate-pulse space-y-4">
+      {[0, 1, 2, 3, 4].map((i) => (
+        <div
+          key={i}
+          className="overflow-hidden rounded-2xl border border-gray-200 dark:border-border"
+        >
+          <div className="flex items-center justify-between bg-gray-50 p-5 dark:bg-muted/50">
+            <div className="h-7 w-36 rounded bg-gray-200 dark:bg-muted" />
+            <div className="h-5 w-5 rounded bg-gray-200 dark:bg-muted" />
+          </div>
+          {/* Home is the one page open by default. */}
+          {i === 0 && (
+            <div className="space-y-6 p-5">
+              {[0, 1].map((s) => (
+                <div key={s}>
+                  <div className="mb-3 flex items-center justify-between">
+                    <div className="h-4 w-32 rounded bg-gray-200 dark:bg-muted" />
+                    <div className="h-7 w-20 rounded-lg bg-gray-200 dark:bg-muted" />
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                    {[0, 1].map((c) => (
+                      <div
+                        key={c}
+                        className="flex items-start gap-4 rounded-xl border border-gray-200 bg-white p-4 shadow-sm dark:border-border dark:bg-card"
+                      >
+                        <div className="h-24 w-32 shrink-0 rounded-lg bg-gray-200 dark:bg-muted" />
+                        <div className="min-w-0 flex-1 space-y-2">
+                          <div className="h-4 w-2/3 rounded bg-gray-200 dark:bg-muted" />
+                          <div className="h-3 w-1/2 rounded bg-gray-200 dark:bg-muted" />
+                          <div className="h-7 w-24 rounded-lg bg-gray-200 dark:bg-muted" />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ))}
     </div>
   );
 }
@@ -903,7 +966,12 @@ export default function AdminSiteMediaPage() {
       toast.error("Default cards can't be deleted. Deactivate to hide it instead.");
       return;
     }
-    if (!confirm(`Delete this card? This cannot be undone.`)) return;
+    const ok = await confirmAction({
+      title: "Delete this card?",
+      description: "This cannot be undone.",
+      confirmLabel: "Delete card",
+    });
+    if (!ok) return;
 
     try {
       const res = await adminDelete("/api/section-cards", { id: card.id });
@@ -937,9 +1005,12 @@ export default function AdminSiteMediaPage() {
         const data = await res.json().catch(() => ({}));
         if (data?.code === "section_would_be_empty") {
           const sectionLabel = SECTION_LABELS[card.section] || card.section;
-          const ok = confirm(
-            `This is the last active card in "${sectionLabel}". Deactivating it will leave that section empty on the website. Continue?`
-          );
+          const ok = await confirmAction({
+            title: "Deactivate the last active card?",
+            description: `This is the last active card in "${sectionLabel}". Deactivating it will leave that section empty on the website.`,
+            confirmLabel: "Deactivate card",
+            hold: false,
+          });
           if (!ok) return;
           res = await sendToggle(true);
         } else {
@@ -961,7 +1032,12 @@ export default function AdminSiteMediaPage() {
   };
 
   const handleResetCardText = async (card: SectionCard) => {
-    if (!confirm("Reset this card's text to the original default? Image and ordering won't change.")) return;
+    const ok = await confirmAction({
+      title: "Reset this card's text to the original default?",
+      description: "Image and ordering won't change.",
+      confirmLabel: "Reset text",
+    });
+    if (!ok) return;
     try {
       const res = await adminPatch("/api/section-cards", {
         id: card.id,
@@ -1054,16 +1130,8 @@ export default function AdminSiteMediaPage() {
         </div>
       </div>
 
-      {loading ? (
-        <div className="space-y-4">
-          {[1, 2, 3, 4].map((i) => (
-            <div
-              key={i}
-              className="bg-white dark:bg-card rounded-xl border border-gray-200 dark:border-border animate-pulse h-28"
-            />
-          ))}
-        </div>
-      ) : items.length === 0 ? (
+      <SkeletonHandoff loading={loading} skeleton={<SiteMediaSkeleton />}>
+      {items.length === 0 ? (
         <div className="text-center py-20 text-gray-500 dark:text-gray-400">
           <p className="text-lg">No site media slots found.</p>
           <p className="text-sm mt-1">
@@ -1176,6 +1244,7 @@ export default function AdminSiteMediaPage() {
           })}
         </div>
       )}
+      </SkeletonHandoff>
 
       {/* ─── Add / Edit Card Dialog ─── */}
       <Dialog open={dialogOpen} onOpenChange={(open) => { if (!open) { setDialogOpen(false); resetForm(); } else { setDialogOpen(true); } }}>

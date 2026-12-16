@@ -30,6 +30,11 @@ import {
 } from "@nkps/shared/components/ui/data-table";
 import { TableExportButton } from "@nkps/shared/components/ui/table-export-button";
 import { Checkbox } from "@nkps/shared/components/ui/checkbox";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { GlideIndicator } from "@nkps/shared/components/ui/glide-indicator";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { Switch } from "@nkps/shared/components/ui/switch";
 import { toast } from "sonner";
 import {
   Plus,
@@ -64,6 +69,79 @@ type Tab = "images" | "events";
 type ViewMode = "list" | "small" | "large";
 
 const VIEW_MODE_STORAGE_KEY = "nkps-gallery-view-mode";
+
+const GRID_COLUMNS: Record<Exclude<ViewMode, "list">, string> = {
+  small: "grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10 2xl:grid-cols-12",
+  large: "grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6",
+};
+
+/** Files finished (uploaded or failed) out of the batch being uploaded. */
+type UploadProgress = { done: number; total: number };
+
+// One file has no intermediate point to report, so it gets no percentage.
+const uploadPercent = ({ done, total }: UploadProgress) =>
+  total > 1 ? (done / total) * 100 : undefined;
+const uploadLabel = ({ done, total }: UploadProgress) =>
+  total > 1 ? `Uploading… ${done} of ${total} done` : "Uploading…";
+
+function TableRowsSkeleton({ thumbnails = false }: { thumbnails?: boolean }) {
+  return (
+    <div className="animate-pulse">
+      <div className="mb-3 flex justify-end">
+        <div className="h-8 w-24 rounded-lg bg-gray-200 dark:bg-muted" />
+      </div>
+      <div className="h-10 border-b border-gray-100 bg-gray-50/60 dark:border-border dark:bg-muted/50" />
+      {[1, 2, 3, 4, 5].map((i) => (
+        <div
+          key={i}
+          className={cn(
+            "flex items-center gap-6 border-b border-gray-100 px-4 last:border-0 dark:border-border",
+            thumbnails ? "h-18" : "h-12"
+          )}
+        >
+          {thumbnails && (
+            <div className="h-12 w-12 shrink-0 rounded-md bg-gray-200 dark:bg-muted" />
+          )}
+          <div className="h-4 flex-1 rounded bg-gray-200 dark:bg-muted" />
+          <div className="h-4 w-20 rounded bg-gray-200 dark:bg-muted" />
+          <div className="hidden h-4 w-20 rounded bg-gray-200 sm:block dark:bg-muted" />
+          <div className="hidden h-4 w-24 rounded bg-gray-200 sm:block dark:bg-muted" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ImagesSkeleton({ viewMode }: { viewMode: ViewMode }) {
+  return (
+    <>
+      <div className="mb-4 flex animate-pulse items-center justify-between gap-3">
+        <div className="h-4 w-28 rounded bg-gray-200 dark:bg-muted" />
+        <div className="h-8.5 w-32 rounded-lg bg-gray-200 sm:w-52 dark:bg-muted" />
+      </div>
+      {viewMode === "list" ? (
+        <div className="erp-table-container">
+          <TableRowsSkeleton thumbnails />
+        </div>
+      ) : (
+        <div className={cn("grid animate-pulse gap-4", GRID_COLUMNS[viewMode])}>
+          {Array.from({ length: viewMode === "small" ? 24 : 12 }, (_, i) => (
+            <div
+              key={i}
+              className="overflow-hidden rounded-lg border border-gray-200 bg-white shadow-sm dark:border-border dark:bg-card"
+            >
+              <div className="aspect-square bg-gray-200 dark:bg-muted" />
+              <div className={viewMode === "small" ? "space-y-1.5 p-1.5" : "space-y-1.5 p-3"}>
+                <div className="h-3.5 w-3/4 rounded bg-gray-200 dark:bg-muted" />
+                <div className="h-3 w-1/2 rounded bg-gray-200 dark:bg-muted" />
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
 
 async function applyCropToImage(src: string, percentCrop: Crop, fileName: string): Promise<File> {
   return new Promise((resolve, reject) => {
@@ -212,6 +290,7 @@ export default function AdminGalleryPage() {
   const [imagesLoading, setImagesLoading] = useState(true);
   const [imageDialogOpen, setImageDialogOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress>({ done: 0, total: 0 });
   const [altText, setAltText] = useState("");
   const [category, setCategory] = useState(CATEGORIES[0]);
   const [eventId, setEventId] = useState("");
@@ -253,6 +332,7 @@ export default function AdminGalleryPage() {
   const [uploadEventId, setUploadEventId] = useState<string>("");
   const [eventUploadFiles, setEventUploadFiles] = useState<FileList | null>(null);
   const [eventUploading, setEventUploading] = useState(false);
+  const [eventUploadProgress, setEventUploadProgress] = useState<UploadProgress>({ done: 0, total: 0 });
   const [eventForm, setEventForm] = useState({
     title: "",
     event_date: "",
@@ -426,6 +506,7 @@ export default function AdminGalleryPage() {
     }
 
     setUploading(true);
+    setUploadProgress({ done: 0, total: files.length });
 
     let succeeded = 0;
     let failed = 0;
@@ -460,6 +541,7 @@ export default function AdminGalleryPage() {
         toast.error(`${files[i].name}: ${err instanceof Error ? err.message : "Upload failed"}`);
         failed++;
       }
+      setUploadProgress({ done: i + 1, total: files.length });
     }
 
     if (succeeded > 0) {
@@ -476,7 +558,12 @@ export default function AdminGalleryPage() {
   };
 
   const handleImageDelete = async (image: GalleryImage) => {
-    if (!confirm(`Delete "${image.alt}"? This cannot be undone.`)) return;
+    const ok = await confirmAction({
+      title: `Delete "${image.alt}"?`,
+      description: "This cannot be undone.",
+      confirmLabel: "Delete image",
+    });
+    if (!ok) return;
 
     try {
       const res = await adminDelete("/api/gallery", { id: image.id, src: image.src });
@@ -517,7 +604,13 @@ export default function AdminGalleryPage() {
   const handleBulkImageDelete = async () => {
     if (selectedImageIds.size === 0) return;
     const count = selectedImageIds.size;
-    if (!confirm(`Delete ${count} image${count === 1 ? "" : "s"}? This cannot be undone.`)) return;
+    const noun = `${count} image${count === 1 ? "" : "s"}`;
+    const ok = await confirmAction({
+      title: `Delete ${noun}?`,
+      description: "This cannot be undone.",
+      confirmLabel: `Delete ${noun}`,
+    });
+    if (!ok) return;
 
     setBulkDeleting(true);
     try {
@@ -557,6 +650,7 @@ export default function AdminGalleryPage() {
     }
 
     setEventUploading(true);
+    setEventUploadProgress({ done: 0, total: eventUploadFiles.length });
 
     // Use event title as alt text
     const currentEvent = events.find((e) => e.id === uploadEventId);
@@ -599,6 +693,7 @@ export default function AdminGalleryPage() {
         toast.error(`${eventUploadFiles[i].name}: ${err instanceof Error ? err.message : "Upload failed"}`);
         failed++;
       }
+      setEventUploadProgress({ done: i + 1, total: eventUploadFiles.length });
     }
 
     // Auto-set cover photo if the event doesn't have one yet
@@ -695,7 +790,12 @@ export default function AdminGalleryPage() {
   };
 
   const handleEventDelete = async (id: string) => {
-    if (!confirm("Delete this gallery event? Photos linked to it will be unlinked but not deleted.")) return;
+    const ok = await confirmAction({
+      title: "Delete this gallery event?",
+      description: "Photos linked to it will be unlinked but not deleted.",
+      confirmLabel: "Delete event",
+    });
+    if (!ok) return;
 
     const result = await adminApi({
       action: "delete",
@@ -738,7 +838,12 @@ export default function AdminGalleryPage() {
   };
 
   const handleEventImageDelete = async (image: GalleryImage) => {
-    if (!confirm(`Remove this photo?`)) return;
+    const ok = await confirmAction({
+      title: "Remove this photo?",
+      description: "It will be deleted from the gallery. This cannot be undone.",
+      confirmLabel: "Remove photo",
+    });
+    if (!ok) return;
 
     try {
       const res = await adminDelete("/api/gallery", { id: image.id, src: image.src });
@@ -896,13 +1001,15 @@ export default function AdminGalleryPage() {
       </div>
 
       {/* Toggle Tabs */}
-      <div className="flex items-center gap-1 mb-6 bg-gray-100 dark:bg-muted rounded-xl p-1 w-fit">
+      <div className="relative isolate flex items-center gap-1 mb-6 bg-gray-100 dark:bg-muted rounded-xl p-1 w-fit">
+        <GlideIndicator activeKey={tab} className="rounded-lg bg-white shadow-sm dark:bg-card" />
         <button
+          data-glide-active={tab === "images" || undefined}
           onClick={() => setTab("images")}
           className={cn(
             "flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-all duration-200",
             tab === "images"
-              ? "bg-white dark:bg-card text-navy-900 dark:text-white shadow-sm"
+              ? "text-navy-900 dark:text-white"
               : "text-gray-500 hover:text-navy-900"
           )}
         >
@@ -910,6 +1017,7 @@ export default function AdminGalleryPage() {
           By Category
         </button>
         <button
+          data-glide-active={tab === "events" || undefined}
           onClick={() => {
             setTab("events");
             clearImageSelection();
@@ -917,7 +1025,7 @@ export default function AdminGalleryPage() {
           className={cn(
             "flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-all duration-200",
             tab === "events"
-              ? "bg-white dark:bg-card text-navy-900 dark:text-white shadow-sm"
+              ? "text-navy-900 dark:text-white"
               : "text-gray-500 hover:text-navy-900"
           )}
         >
@@ -1034,29 +1142,27 @@ export default function AdminGalleryPage() {
                   </div>
                 </div>
 
-                <Button
+                <ProgressButton
                   onClick={handleImageUpload}
-                  disabled={uploading || !files || files.length === 0}
+                  pending={uploading}
+                  progress={uploadPercent(uploadProgress)}
+                  pendingLabel={uploadLabel(uploadProgress)}
+                  disabled={!files || files.length === 0}
                   className="w-full bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900 h-11 rounded-xl font-medium"
                 >
-                  {uploading ? (
-                    <>
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      Uploading...
-                    </>
-                  ) : (
-                    <>
-                      <Upload className="mr-2 h-4 w-4" />
-                      Upload {files && files.length > 1 ? `${files.length} Images` : "Image"}
-                    </>
-                  )}
-                </Button>
+                  <Upload className="mr-2 h-4 w-4" />
+                  Upload {files && files.length > 1 ? `${files.length} Images` : "Image"}
+                </ProgressButton>
               </div>
             </DialogContent>
           </Dialog>
 
+          <SkeletonHandoff
+            loading={imagesLoading}
+            skeleton={<ImagesSkeleton viewMode={viewMode} />}
+          >
           {/* Selection + view-mode toolbar */}
-          {!imagesLoading && images.length > 0 && (
+          {images.length > 0 && (
             <div className="flex items-center justify-between mb-4 text-sm gap-3">
               <label className="flex items-center gap-2 cursor-pointer text-gray-600 dark:text-gray-300 select-none">
                 <Checkbox
@@ -1098,17 +1204,19 @@ export default function AdminGalleryPage() {
                   </>
                 )}
                 {/* View mode toggle */}
-                <div className="flex items-center rounded-lg border border-gray-200 dark:border-border bg-white dark:bg-card p-0.5">
+                <div className="relative isolate flex items-center rounded-lg border border-gray-200 dark:border-border bg-white dark:bg-card p-0.5">
+                  <GlideIndicator activeKey={viewMode} className="rounded-md bg-navy-900" />
                   <button
                     type="button"
                     onClick={() => updateViewMode("list")}
                     title="List view"
                     aria-label="List view"
                     aria-pressed={viewMode === "list"}
+                    data-glide-active={viewMode === "list" || undefined}
                     className={cn(
                       "flex items-center gap-1.5 px-2.5 h-7 rounded-md text-xs font-medium transition-colors",
                       viewMode === "list"
-                        ? "bg-navy-900 text-white"
+                        ? "text-white"
                         : "text-gray-500 dark:text-gray-400 hover:text-navy-900 dark:hover:text-white"
                     )}
                   >
@@ -1121,10 +1229,11 @@ export default function AdminGalleryPage() {
                     title="Small icons"
                     aria-label="Small icons"
                     aria-pressed={viewMode === "small"}
+                    data-glide-active={viewMode === "small" || undefined}
                     className={cn(
                       "flex items-center gap-1.5 px-2.5 h-7 rounded-md text-xs font-medium transition-colors",
                       viewMode === "small"
-                        ? "bg-navy-900 text-white"
+                        ? "text-white"
                         : "text-gray-500 dark:text-gray-400 hover:text-navy-900 dark:hover:text-white"
                     )}
                   >
@@ -1137,10 +1246,11 @@ export default function AdminGalleryPage() {
                     title="Large icons"
                     aria-label="Large icons"
                     aria-pressed={viewMode === "large"}
+                    data-glide-active={viewMode === "large" || undefined}
                     className={cn(
                       "flex items-center gap-1.5 px-2.5 h-7 rounded-md text-xs font-medium transition-colors",
                       viewMode === "large"
-                        ? "bg-navy-900 text-white"
+                        ? "text-white"
                         : "text-gray-500 dark:text-gray-400 hover:text-navy-900 dark:hover:text-white"
                     )}
                   >
@@ -1153,22 +1263,7 @@ export default function AdminGalleryPage() {
           )}
 
           {/* Images Grid / List */}
-          {imagesLoading ? (
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
-              {[1, 2, 3, 4, 5, 6, 7, 8].map((i) => (
-                <div
-                  key={i}
-                  className="bg-white dark:bg-card rounded-lg overflow-hidden shadow-sm border border-gray-200 dark:border-border animate-pulse"
-                >
-                  <div className="aspect-square bg-gray-200 dark:bg-muted" />
-                  <div className="p-2 space-y-1.5">
-                    <div className="h-3 bg-gray-200 dark:bg-muted rounded w-3/4" />
-                    <div className="h-2.5 bg-gray-200 dark:bg-muted rounded w-1/2" />
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : images.length === 0 ? (
+          {images.length === 0 ? (
             <div className="text-center py-20 text-gray-500 dark:text-gray-400">
               <p className="text-lg">No gallery images yet.</p>
               <p className="text-sm mt-1">Click &quot;Add Images&quot; to get started.</p>
@@ -1274,14 +1369,7 @@ export default function AdminGalleryPage() {
               </Table>
             </div>
           ) : (
-            <div
-              className={cn(
-                "grid gap-4",
-                viewMode === "small"
-                  ? "grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10 2xl:grid-cols-12"
-                  : "grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6"
-              )}
-            >
+            <div className={cn("grid gap-4", GRID_COLUMNS[viewMode])}>
               {images.map((image) => {
                 const isSelected = selectedImageIds.has(image.id);
                 const isSmall = viewMode === "small";
@@ -1360,6 +1448,7 @@ export default function AdminGalleryPage() {
               })}
             </div>
           )}
+          </SkeletonHandoff>
         </>
       )}
 
@@ -1416,15 +1505,13 @@ export default function AdminGalleryPage() {
                     />
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
+                <div className="flex items-center gap-3">
+                  <Switch
                     id="is_public"
                     checked={eventForm.is_public}
-                    onChange={(e) =>
-                      setEventForm({ ...eventForm, is_public: e.target.checked })
+                    onCheckedChange={(checked) =>
+                      setEventForm({ ...eventForm, is_public: checked })
                     }
-                    className="rounded border-gray-300 dark:border-gray-600"
                   />
                   <Label htmlFor="is_public" className="mb-0 text-xs font-medium">
                     Visible on public gallery
@@ -1522,33 +1609,30 @@ export default function AdminGalleryPage() {
                   Photos will be tagged with the event title for accessibility.
                 </p>
 
-                <Button
+                <ProgressButton
                   onClick={handleEventUpload}
-                  disabled={eventUploading || !eventUploadFiles || eventUploadFiles.length === 0}
+                  pending={eventUploading}
+                  progress={uploadPercent(eventUploadProgress)}
+                  pendingLabel={uploadLabel(eventUploadProgress)}
+                  disabled={!eventUploadFiles || eventUploadFiles.length === 0}
                   className="w-full bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900 h-11 rounded-xl font-medium"
                 >
-                  {eventUploading ? (
-                    <>
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      Uploading...
-                    </>
-                  ) : (
-                    <>
-                      <Upload className="mr-2 h-4 w-4" />
-                      Upload {eventUploadFiles && eventUploadFiles.length > 1 ? `${eventUploadFiles.length} Images` : "Image"}
-                    </>
-                  )}
-                </Button>
+                  <Upload className="mr-2 h-4 w-4" />
+                  Upload {eventUploadFiles && eventUploadFiles.length > 1 ? `${eventUploadFiles.length} Images` : "Image"}
+                </ProgressButton>
               </div>
             </DialogContent>
           </Dialog>
 
           {/* Events Table */}
-          {eventsLoading ? (
-            <div className="flex items-center justify-center h-64">
-              <Loader2 className="h-8 w-8 animate-spin text-navy-900 dark:text-white" />
-            </div>
-          ) : (
+          <SkeletonHandoff
+            loading={eventsLoading}
+            skeleton={
+              <div className="erp-table-container p-4 sm:p-6">
+                <TableRowsSkeleton />
+              </div>
+            }
+          >
             <div className="erp-table-container p-4 sm:p-6">
               {events.length === 0 ? (
                 <div className="text-center py-12 text-gray-400 dark:text-gray-500">
@@ -1711,7 +1795,7 @@ export default function AdminGalleryPage() {
                 </>
               )}
             </div>
-          )}
+          </SkeletonHandoff>
         </>
       )}
     </div>

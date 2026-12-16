@@ -23,6 +23,9 @@ import {
   TrendingUp,
 } from "lucide-react";
 import type { AttendanceStatus } from "@nkps/shared/types";
+import { getCurrentEnrollment } from "@/lib/current-enrollment";
+import { PageHandoff } from "@/components/portal/PageHandoff";
+import { AttendanceSkeleton } from "@/components/portal/skeletons";
 
 interface AttendanceRecord {
   date: string;
@@ -77,12 +80,7 @@ export default function StudentAttendancePage() {
       }
 
       // Get enrollment
-      const { data: enrollment } = await supabase
-        .from("student_enrollments")
-        .select("class_id")
-        .eq("student_id", studentId)
-        .limit(1)
-        .single();
+      const enrollment = await getCurrentEnrollment(supabase, studentId);
 
       if (!enrollment) {
         setLoading(false);
@@ -168,15 +166,9 @@ export default function StudentAttendancePage() {
     });
   };
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="h-8 w-8 animate-spin rounded-full border-4 border-navy-900 border-t-transparent" />
-      </div>
-    );
-  }
+  if (loading) return <PageHandoff loading skeleton={<AttendanceSkeleton />} />;
 
-  return (
+  const content = (
     <div className="space-y-6">
       {/* Header */}
       <div>
@@ -386,4 +378,6 @@ export default function StudentAttendancePage() {
       )}
     </div>
   );
+
+  return <PageHandoff skeleton={<AttendanceSkeleton />}>{content}</PageHandoff>;
 }

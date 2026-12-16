@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, useRef } from "react";
+import { examAppliesToClass } from "@/lib/exam-level";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { useUrlState } from "@nkps/shared/lib/hooks/use-url-state";
 import {
@@ -28,8 +29,10 @@ import { Button } from "@nkps/shared/components/ui/button";
 import { Badge } from "@nkps/shared/components/ui/badge";
 import { toast } from "sonner";
 import { Save, Loader2, Sparkles } from "lucide-react";
-import { formatClassName } from "@nkps/shared/lib/utils";
 import type { Class, ExamType } from "@nkps/shared/types";
+import { PageHandoff } from "@/components/portal/PageHandoff";
+import { PickerSkeleton } from "@/components/portal/skeletons";
+import { ClassSelect } from "@/components/ClassSelect";
 
 interface EnrolledStudent {
   student_id: string;
@@ -72,6 +75,10 @@ export default function TeacherNonScholasticPage() {
   const [selectedParentSubjectId, setSelectedParentSubjectId] = useUrlState("subject_id");
 
   const [entries, setEntries] = useState<EntriesMap>({});
+  // What the server holds for this grid. Save sends only the cells that
+  // differ, so a colleague's grades are never overwritten by a stale screen.
+  const [savedEntries, setSavedEntries] = useState<EntriesMap>({});
+  const [loadFailed, setLoadFailed] = useState(false);
   // Map from scale_id → ordered list of band labels for that scale.
   const [bandsByScale, setBandsByScale] = useState<Record<string, GradeBandLite[]>>({});
   const [defaultScaleId, setDefaultScaleId] = useState<string | null>(null);
@@ -79,6 +86,21 @@ export default function TeacherNonScholasticPage() {
   const [loading, setLoading] = useState(true);
   const [loadingGrid, setLoadingGrid] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  // Schools name exams the same at every level ("Half Yearly" for I–V and for
+  // VI–VIII), so offer only the ones this class sits.
+  const classExams = useMemo(() => {
+    const cls = classes.find((c) => c.id === selectedClassId);
+    return cls
+      ? examTypes.filter((et) => examAppliesToClass(et.class_level ?? "all", cls.name))
+      : examTypes;
+  }, [classes, examTypes, selectedClassId]);
+  const examDoesNotFit =
+    examTypes.some((et) => et.id === selectedExamTypeId) &&
+    !classExams.some((et) => et.id === selectedExamTypeId);
+  useEffect(() => {
+    if (examDoesNotFit) setSelectedExamTypeId("");
+  }, [examDoesNotFit, setSelectedExamTypeId]);
 
   // Fetch teacher's assigned classes, parent subjects, exam types, and default
   // non-scholastic scale on mount.
@@ -137,6 +159,11 @@ export default function TeacherNonScholasticPage() {
         .eq("is_current", true)
         .maybeSingle();
       if (currentYear?.id) {
+        // Exams here are this session's, so last session's classes (same
+        // names, no matching exam) would only be traps.
+        setClasses((list) =>
+          list.filter((c) => c.academic_year_id === currentYear.id)
+        );
         const { data: ets } = await supabase
           .from("exam_types")
           .select("*")
@@ -239,21 +266,34 @@ export default function TeacherNonScholasticPage() {
     };
   }, [selectedParentSubjectId, selectedClassId, defaultScaleId]);
 
+  const latestLoad = useRef(0);
   const fetchStudentsAndGrid = useCallback(async () => {
+    // A slow answer for the class just left must not land on this one.
+    const load = ++latestLoad.current;
     if (!selectedClassId || !selectedExamTypeId || !selectedParentSubjectId) {
       setStudents([]);
       setEntries({});
+      setLoadingGrid(false);
       return;
     }
     setLoadingGrid(true);
+    setLoadFailed(false);
     const supabase = createClient();
 
-    const { data: enrollments } = await supabase
+    const { data: enrollments, error: enrollErr } = await supabase
       .from("student_enrollments")
       .select("student_id, roll_number, students(full_name)")
       .eq("class_id", selectedClassId)
       .eq("status", "active")
       .order("roll_number", { ascending: true });
+
+    if (load !== latestLoad.current) return;
+    if (enrollErr) {
+      setStudents([]);
+      setLoadFailed(true);
+      setLoadingGrid(false);
+      return;
+    }
 
     const enrolled: EnrolledStudent[] = (enrollments ?? []).map((e) => ({
       student_id: e.student_id as string,
@@ -265,21 +305,37 @@ export default function TeacherNonScholasticPage() {
 
     // Load any existing assessments for these sub-subjects in this exam.
     if (subSubjects.length > 0) {
-      const subIds = subSubjects.map((s) => s.id);
-      const { data: existing } = await supabase
-        .from("non_scholastic_assessments")
-        .select("student_id, sub_subject_id, grade_label")
-        .eq("class_id", selectedClassId)
-        .eq("exam_type_id", selectedExamTypeId)
-        .in("sub_subject_id", subIds);
+      const res = await fetch(
+        `/api/non-scholastic-assessments?class_id=${encodeURIComponent(
+          selectedClassId
+        )}&exam_type_id=${encodeURIComponent(selectedExamTypeId)}`
+      ).catch(() => null);
+      const body = res?.ok ? await res.json().catch(() => null) : null;
+      if (load !== latestLoad.current) return;
+      // Showing blank cells here would invite a Save that clears every grade.
+      if (!body) {
+        setStudents([]);
+        setLoadFailed(true);
+        setLoadingGrid(false);
+        return;
+      }
+      const shown = new Set(subSubjects.map((s) => s.id));
+      const existing = (
+        body.data as Array<{
+          student_id: string;
+          sub_subject_id: string;
+          grade_label: string;
+        }>
+      ).filter((r) => shown.has(r.sub_subject_id));
       const next: EntriesMap = {};
-      for (const row of existing ?? []) {
-        next[cellKey(row.student_id as string, row.sub_subject_id as string)] =
-          row.grade_label as string;
+      for (const row of existing) {
+        next[cellKey(row.student_id, row.sub_subject_id)] = row.grade_label;
       }
       setEntries(next);
+      setSavedEntries(next);
     } else {
       setEntries({});
+      setSavedEntries({});
     }
 
     setLoadingGrid(false);
@@ -330,8 +386,10 @@ export default function TeacherNonScholasticPage() {
     }> = [];
     for (const s of students) {
       for (const sub of subSubjects) {
-        const val = entries[cellKey(s.student_id, sub.id)] ?? "";
-        // Send both set + cleared cells so the server honours clears via delete.
+        const key = cellKey(s.student_id, sub.id);
+        const val = entries[key] ?? "";
+        // A cleared cell is sent as null so the server deletes it.
+        if (val === (savedEntries[key] ?? "")) continue;
         payloadEntries.push({
           student_id: s.student_id,
           sub_subject_id: sub.id,
@@ -341,7 +399,7 @@ export default function TeacherNonScholasticPage() {
     }
 
     if (payloadEntries.length === 0) {
-      toast.error("Nothing to save");
+      toast.info("Nothing has changed");
       return;
     }
 
@@ -361,6 +419,7 @@ export default function TeacherNonScholasticPage() {
         toast.error(data.error ?? "Failed to save assessments");
         return;
       }
+      setSavedEntries(entries);
       toast.success(
         `Saved ${data.saved ?? 0} · cleared ${data.cleared ?? 0}`
       );
@@ -371,15 +430,9 @@ export default function TeacherNonScholasticPage() {
     }
   }
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-6 w-6 animate-spin" />
-      </div>
-    );
-  }
+  if (loading) return <PageHandoff loading skeleton={<PickerSkeleton fields={3} />} />;
 
-  return (
+  const content = (
     <div className="space-y-6">
       <div>
         <h1 className="font-heading text-2xl font-bold text-navy-900 dark:text-white">
@@ -397,25 +450,11 @@ export default function TeacherNonScholasticPage() {
               <label className="text-sm font-medium text-navy-900 dark:text-white">
                 Class
               </label>
-              <Select
+              <ClassSelect
+                classes={classes}
                 value={selectedClassId}
-                items={classes.map((cls) => ({
-                  value: cls.id,
-                  label: formatClassName(cls),
-                }))}
-                onValueChange={(v) => v && setSelectedClassId(v)}
-              >
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder="Select class" />
-                </SelectTrigger>
-                <SelectContent>
-                  {classes.map((cls) => (
-                    <SelectItem key={cls.id} value={cls.id} label={formatClassName(cls)}>
-                      {formatClassName(cls)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                onValueChange={setSelectedClassId}
+              />
             </div>
 
             <div className="space-y-2">
@@ -424,14 +463,14 @@ export default function TeacherNonScholasticPage() {
               </label>
               <Select
                 value={selectedExamTypeId}
-                items={examTypes.map((et) => ({ value: et.id, label: et.name }))}
+                items={classExams.map((et) => ({ value: et.id, label: et.name }))}
                 onValueChange={(v) => v && setSelectedExamTypeId(v)}
               >
                 <SelectTrigger className="w-full">
                   <SelectValue placeholder="Select exam" />
                 </SelectTrigger>
                 <SelectContent>
-                  {examTypes.map((et) => (
+                  {classExams.map((et) => (
                     <SelectItem key={et.id} value={et.id} label={et.name}>
                       {et.name}
                     </SelectItem>
@@ -481,7 +520,7 @@ export default function TeacherNonScholasticPage() {
             </div>
             <Button
               onClick={handleSave}
-              disabled={saving || students.length === 0 || subSubjects.length === 0}
+              disabled={saving || loadingGrid || students.length === 0 || subSubjects.length === 0}
               className="bg-navy-900 text-white hover:bg-navy-900/90"
             >
               {saving ? (
@@ -497,6 +536,11 @@ export default function TeacherNonScholasticPage() {
               <div className="flex items-center justify-center py-12">
                 <Loader2 className="h-6 w-6 animate-spin" />
               </div>
+            ) : loadFailed ? (
+              <p className="text-center text-red-600 dark:text-red-400 py-12">
+                Could not load what is already saved, so nothing is shown.
+                Refresh the page to try again.
+              </p>
             ) : subSubjects.length === 0 ? (
               <p className="text-center text-gray-400 dark:text-gray-500 py-12">
                 No active sub-subjects configured for this co-scholastic subject.
@@ -579,4 +623,6 @@ export default function TeacherNonScholasticPage() {
       )}
     </div>
   );
+
+  return <PageHandoff skeleton={<PickerSkeleton fields={3} />}>{content}</PageHandoff>;
 }

@@ -25,6 +25,9 @@ import {
   type TableColumns,
 } from "@nkps/shared/components/ui/data-table";
 import { TableExportButton } from "@nkps/shared/components/ui/table-export-button";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import { toast } from "sonner";
 import { Plus, Download, Trash2, Loader2, Search, UserCheck, FileText, Upload } from "lucide-react";
 import { adminFetch, adminDelete } from "@nkps/shared/lib/admin-api";
@@ -32,6 +35,30 @@ import { uploadToStorage } from "@nkps/shared/lib/supabase/upload";
 import { FileDropZone } from "@nkps/shared/components/FileDropZone";
 import { AcademicYearSelect } from "@nkps/shared/components/AcademicYearSelect";
 import type { TransferCertificate, Student } from "@nkps/shared/types";
+import { SearchInput } from "@nkps/shared/components/ui/search-input";
+
+function CertificatesSkeleton() {
+  return (
+    <div className="animate-pulse">
+      <div className="mb-3 flex justify-end">
+        <div className="h-8 w-24 rounded-lg bg-gray-200 dark:bg-muted" />
+      </div>
+      <div className="h-10 border-b border-gray-100 bg-gray-50/60 dark:border-border dark:bg-muted/50" />
+      {[1, 2, 3, 4, 5].map((i) => (
+        <div
+          key={i}
+          className="flex h-12 items-center gap-6 border-b border-gray-100 px-4 last:border-0 dark:border-border"
+        >
+          <div className="h-4 flex-1 rounded bg-gray-200 dark:bg-muted" />
+          <div className="h-4 w-20 rounded bg-gray-200 dark:bg-muted" />
+          <div className="hidden h-4 w-20 rounded bg-gray-200 sm:block dark:bg-muted" />
+          <div className="hidden h-4 w-24 rounded bg-gray-200 sm:block dark:bg-muted" />
+          <div className="h-6 w-16 rounded bg-gray-200 dark:bg-muted" />
+        </div>
+      ))}
+    </div>
+  );
+}
 
 export default function AdminTransferCertificatesPage() {
   const [certificates, setCertificates] = useState<TransferCertificate[]>([]);
@@ -172,8 +199,12 @@ export default function AdminTransferCertificatesPage() {
   };
 
   const handleDelete = async (tc: TransferCertificate) => {
-    if (!confirm(`Delete TC for "${tc.student_name}"? This cannot be undone.`))
-      return;
+    const ok = await confirmAction({
+      title: `Delete TC for "${tc.student_name}"?`,
+      description: "This cannot be undone.",
+      confirmLabel: "Delete TC",
+    });
+    if (!ok) return;
 
     try {
       const res = await adminDelete("/api/transfer-certificates", { id: tc.id, fileUrl: tc.file_url });
@@ -360,50 +391,35 @@ export default function AdminTransferCertificatesPage() {
               />
             </div>
 
-            <Button
+            <ProgressButton
               onClick={handleUpload}
+              pending={uploading}
+              pendingLabel="Uploading…"
               disabled={
-                uploading ||
                 !file ||
                 !selectedStudent ||
                 !selectedStudent.date_of_birth
               }
               className="w-full bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900 h-11 rounded-xl font-medium"
             >
-              {uploading ? (
-                <>
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  Uploading...
-                </>
-              ) : (
-                <>
-                  <Upload className="mr-2 h-4 w-4" />
-                  Upload Certificate
-                </>
-              )}
-            </Button>
+              <Upload className="mr-2 h-4 w-4" />
+              Upload Certificate
+            </ProgressButton>
           </div>
         </DialogContent>
       </Dialog>
 
-      <div className="relative mb-4 max-w-sm">
-        <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" />
-        <Input
-          placeholder="Search by name or admission no..."
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          className="pl-9"
-        />
-      </div>
+      <SearchInput
+        className="mb-4"
+        placeholder="Search certificates…"
+        hint="Search by name or admission no…"
+        value={searchQuery}
+        onValueChange={setSearchQuery}
+      />
 
       <div className="erp-table-container overflow-hidden">
-        {loading ? (
-          <div className="p-8 space-y-3">
-            {[1, 2, 3].map((i) => (
-              <div key={i} className="h-12 bg-gray-100 dark:bg-muted rounded animate-pulse" />
-            ))}
-          </div>
-        ) : filtered.length === 0 ? (
+        <SkeletonHandoff loading={loading} skeleton={<CertificatesSkeleton />}>
+        {filtered.length === 0 ? (
           <div className="p-8 text-center text-gray-500 dark:text-gray-400">
             {searchQuery
               ? "No certificates match your search."
@@ -480,6 +496,7 @@ export default function AdminTransferCertificatesPage() {
           </Table>
           </>
         )}
+        </SkeletonHandoff>
       </div>
     </div>
   );

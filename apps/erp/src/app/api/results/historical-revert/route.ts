@@ -2,12 +2,13 @@
 //
 // Admin-only revert of a results historical-import batch. Mirrors the fees
 // revert endpoint with adjusted guards:
-//   • Block revert if any row in the batch is referenced by a published
-//     marksheet (marksheet_publications.batch — see migration-041). The
+//   • Block revert if a finalized marksheet covers any row in the batch. The
 //     parent has already seen those marks; silently deleting would corrupt
 //     a published artifact.
 
 import { NextRequest, NextResponse } from "next/server";
+import { dbErrorResponse } from "@nkps/shared/lib/api-errors";
+import { fetchAllRows } from "@nkps/shared/lib/fetch-all-rows";
 import { headers } from "next/headers";
 import { createAdminClient } from "@nkps/shared/lib/supabase/admin";
 
@@ -53,15 +54,22 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const { data: rows, error: rowsErr } = await admin
-    .from("results")
-    .select("id, student_id, class_id, exam_type_id, is_published")
-    .eq("import_batch_id", batchId)
-    .eq("source", "historical_import");
+  // Paged: a batch runs to several thousand marks, and the guards below have
+  // to look at all of them.
+  const { data: rows, error: rowsErr } = await fetchAllRows((from, to) =>
+    admin
+      .from("results")
+      .select("id, student_id, class_id, exam_type_id, is_published")
+      .eq("import_batch_id", batchId)
+      .eq("source", "historical_import")
+      .order("id")
+      .range(from, to)
+  );
   if (rowsErr) {
-    return NextResponse.json({ error: rowsErr.message }, { status: 500 });
+    console.error("[results.historical-revert] read batch:", rowsErr);
+    return NextResponse.json({ error: "Could not read the import" }, { status: 500 });
   }
-  if (!rows || rows.length === 0) {
+  if (rows.length === 0) {
     return NextResponse.json(
       { error: `No historical-import rows found for batch ${batchId}` },
       { status: 404 }
@@ -84,28 +92,32 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // Guard: block if any row was included in a marksheet publication.
-  // marksheet_publications stores its batch in `result_ids text[]` (per
-  // migration 041); we look for any publication intersecting our row IDs.
-  const rowIds = rows.map((r) => r.id as string);
-  let publishedCount = 0;
-  for (let i = 0; i < rowIds.length; i += 200) {
-    const chunk = rowIds.slice(i, i + 200);
-    const { count, error } = await admin
+  // Guard: block if a finalized marksheet covers any of these marks — the
+  // exam's own marksheet, or the year-final of the class they sit in.
+  const classIds = [...new Set(rows.map((r) => r.class_id as string))];
+  const inBatch = new Set(rows.map((r) => `${r.student_id}|${r.exam_type_id}`));
+  const studentsInBatch = new Set(rows.map((r) => `${r.student_id}|${r.class_id}`));
+  const { data: sheets, error: sheetsErr } = await fetchAllRows((from, to) =>
+    admin
       .from("marksheet_publications")
-      .select("id", { count: "exact", head: true })
-      .overlaps("result_ids", chunk);
-    if (error) {
-      // marksheet_publications may not exist in all envs — log and continue.
-      // The .overlaps will return PGRST116 if the column is missing. Be
-      // conservative on real errors.
-      if (!String(error.code ?? "").startsWith("PGRST")) {
-        return NextResponse.json({ error: error.message }, { status: 500 });
-      }
-    } else {
-      publishedCount += count ?? 0;
-    }
+      .select("id, student_id, class_id, exam_type_id, kind")
+      .in("class_id", classIds)
+      .is("unpublished_at", null)
+      .order("id")
+      .range(from, to)
+  );
+  if (sheetsErr) {
+    console.error("[results.historical-revert] marksheets:", sheetsErr);
+    return NextResponse.json(
+      { error: "Could not check for finalized marksheets. Nothing was removed." },
+      { status: 500 }
+    );
   }
+  const publishedCount = sheets.filter((p) =>
+    p.kind === "year_final"
+      ? studentsInBatch.has(`${p.student_id}|${p.class_id}`)
+      : inBatch.has(`${p.student_id}|${p.exam_type_id}`)
+  ).length;
   if (publishedCount > 0) {
     return NextResponse.json(
       {
@@ -122,7 +134,7 @@ export async function POST(req: NextRequest) {
     .eq("import_batch_id", batchId)
     .eq("source", "historical_import");
   if (delErr) {
-    return NextResponse.json({ error: delErr.message }, { status: 500 });
+    return dbErrorResponse(delErr, "results/historical-revert delete results");
   }
 
   // The importer also materializes enrollment rows for the imported session.
@@ -140,7 +152,7 @@ export async function POST(req: NextRequest) {
     console.error("[results.historical-revert] enrollment delete:", enrollDelErr);
     return NextResponse.json(
       {
-        error: `Results were removed, but the imported enrollment records could not be deleted: ${enrollDelErr.message}`,
+        error: `Results were removed, but the imported enrollment records could not be deleted. Remove them by hand.`,
         deleted: count ?? rows.length,
         batch_id: batchId,
       },

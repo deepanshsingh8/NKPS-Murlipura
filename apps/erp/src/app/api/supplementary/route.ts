@@ -1,6 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@nkps/shared/lib/supabase/server";
 import { supplementaryAttemptsBulkSchema } from "@nkps/shared/lib/validations";
+import { teacherTeachesClassSubject } from "@/lib/teacher-scope";
+import {
+  authorizeMarksCaller,
+  checkStudentsInClass,
+  loadExamTarget,
+} from "@/lib/marks-entry";
+import { editorReader } from "@/lib/editor-reader";
 
 // GET /api/supplementary?class_id=&parent_exam_type_id=&student_id=
 // List existing supplementary_attempts. RLS scopes visibility per role.
@@ -18,7 +25,8 @@ export async function GET(request: NextRequest) {
   const examTypeId = params.get("parent_exam_type_id");
   const studentId = params.get("student_id");
 
-  let query = supabase
+  const reader = await editorReader(supabase, user.id, "supplementary_exams");
+  let query = reader
     .from("supplementary_attempts")
     .select(
       "id, student_id, parent_exam_type_id, subject_id, class_id, retest_date, marks_obtained, max_marks, passed, entered_by, created_at, updated_at"
@@ -45,33 +53,11 @@ export async function GET(request: NextRequest) {
 // (marks_obtained / max_marks) >= retest pass mark, but we leave the
 // decision in the UI so admins can manually override edge cases.
 export async function POST(request: Request) {
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const caller = await authorizeMarksCaller("supplementary_exams");
+  if (!caller.ok) {
+    return NextResponse.json({ error: caller.error }, { status: caller.status });
   }
-
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("role")
-    .eq("id", user.id)
-    .single();
-  if (!profile) {
-    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-  }
-  if (profile.role !== "admin" && profile.role !== "teacher") {
-    const { data: perm } = await supabase
-      .from("editor_permissions")
-      .select("feature_key")
-      .eq("editor_id", user.id)
-      .eq("feature_key", "supplementary_exams")
-      .maybeSingle();
-    if (!perm) {
-      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-    }
-  }
+  const { admin } = caller;
 
   const body = await request.json();
   const parsed = supplementaryAttemptsBulkSchema.safeParse(body);
@@ -83,6 +69,48 @@ export async function POST(request: Request) {
   }
   const { class_id, parent_exam_type_id, retest_date, entries } = parsed.data;
 
+  if (caller.teacherId) {
+    for (const subjectId of new Set(entries.map((e) => e.subject_id))) {
+      if (
+        !(await teacherTeachesClassSubject(
+          admin,
+          caller.teacherId,
+          class_id,
+          subjectId
+        ))
+      ) {
+        return NextResponse.json(
+          { error: "You don't teach this class/subject" },
+          { status: 403 }
+        );
+      }
+    }
+  }
+  const tooHigh = entries.filter((e) => e.marks_obtained > e.max_marks).length;
+  if (tooHigh > 0) {
+    return NextResponse.json(
+      { error: "Retest marks cannot be more than the retest maximum" },
+      { status: 400 }
+    );
+  }
+  // No marksheet-lock check here on purpose: retests are sat after the
+  // marksheet is finalized, and the result is then re-finalized.
+  const exam = await loadExamTarget(admin, class_id, parent_exam_type_id);
+  if (!exam.ok) {
+    return NextResponse.json({ error: exam.error }, { status: exam.status });
+  }
+  const notInClass = await checkStudentsInClass(
+    admin,
+    class_id,
+    entries.map((e) => e.student_id)
+  );
+  if (notInClass) {
+    return NextResponse.json(
+      { error: notInClass.error },
+      { status: notInClass.status }
+    );
+  }
+
   const rows = entries.map((e) => ({
     student_id: e.student_id,
     parent_exam_type_id,
@@ -92,10 +120,10 @@ export async function POST(request: Request) {
     marks_obtained: e.marks_obtained,
     max_marks: e.max_marks,
     passed: e.passed,
-    entered_by: user.id,
+    entered_by: caller.userId,
   }));
 
-  const { data, error } = await supabase
+  const { data, error } = await admin
     .from("supplementary_attempts")
     .upsert(rows, {
       onConflict: "student_id,parent_exam_type_id,subject_id",

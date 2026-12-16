@@ -10,6 +10,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@nkps/shared/components/ui/card";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -18,6 +19,7 @@ import {
 } from "lucide-react";
 import { EXAM_KIND_LABEL } from "../helpers";
 import type { ExamKind } from "@nkps/shared/types";
+import { TableBones } from "@/components/exams/Bones";
 
 export interface WeightageRow {
   exam_type_id: string;
@@ -92,107 +94,110 @@ export function WeightageSection({
           </div>
         )}
 
-        {loading ? (
-          <div className="py-8 flex justify-center">
-            <Loader2 className="h-5 w-5 animate-spin text-navy-900 dark:text-white" />
-          </div>
-        ) : rows.length === 0 ? (
-          <p className="text-sm text-gray-500 dark:text-gray-400 py-6 text-center">
-            No exam types configured for this academic year yet. Add them
-            under Exams → Exam Types first.
-          </p>
-        ) : (
-          <div className="rounded-lg border border-gray-200 dark:border-border overflow-hidden">
-            <div className="grid grid-cols-[48px_minmax(140px,2fr)_110px_120px_130px_90px] gap-2 px-3 py-2 bg-gray-50 dark:bg-muted/40 text-[10px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">
-              <span>Incl.</span>
-              <span>Exam</span>
-              <span>Kind</span>
-              <span>Weight (%)</span>
-              <span>Max marks</span>
-              <span>Sort</span>
-            </div>
-            <div className="divide-y divide-gray-100 dark:divide-border">
-              {rows.map((row) => {
-                const disabled = !row.is_applicable;
-                return (
-                  <div
-                    key={row.exam_type_id}
-                    className="grid grid-cols-[48px_minmax(140px,2fr)_110px_120px_130px_90px] gap-2 px-3 py-2 items-center"
-                  >
-                    <Checkbox
-                      checked={row.is_applicable}
-                      onCheckedChange={(v) =>
-                        onUpdateRow(row.exam_type_id, {
-                          is_applicable: Boolean(v),
-                        })
-                      }
-                    />
-                    <span
-                      className={`text-sm truncate ${
-                        disabled
-                          ? "text-gray-400 dark:text-gray-600"
-                          : "text-navy-900 dark:text-white"
-                      }`}
-                      title={row.exam_name}
-                    >
-                      {row.exam_name}
-                    </span>
-                    <Badge variant="outline" className="text-[10px] font-normal">
-                      {EXAM_KIND_LABEL[row.kind]}
-                    </Badge>
-                    <Input
-                      type="number"
-                      min={0}
-                      max={100}
-                      step="0.5"
-                      value={row.weightage}
-                      onChange={(e) =>
-                        onUpdateRow(row.exam_type_id, {
-                          weightage:
-                            e.target.value === ""
-                              ? ""
-                              : Number(e.target.value),
-                        })
-                      }
-                      disabled={disabled}
-                      placeholder="—"
-                      className="font-mono"
-                    />
-                    <Input
-                      type="number"
-                      min={0}
-                      step="1"
-                      value={row.max_marks_override}
-                      onChange={(e) =>
-                        onUpdateRow(row.exam_type_id, {
-                          max_marks_override:
-                            e.target.value === ""
-                              ? ""
-                              : Number(e.target.value),
-                        })
-                      }
-                      disabled={disabled}
-                      placeholder="(default)"
-                      className="font-mono"
-                    />
-                    <Input
-                      type="number"
-                      min={0}
-                      step="1"
-                      value={row.sort_order}
-                      onChange={(e) =>
-                        onUpdateRow(row.exam_type_id, {
-                          sort_order: Number(e.target.value) || 0,
-                        })
-                      }
-                      className="font-mono"
-                    />
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
+        <SkeletonHandoff
+          loading={loading}
+          skeleton={<TableBones rows={4} columns={5} />}
+        >
+          {() =>
+            rows.length === 0 ? (
+              <p className="text-sm text-gray-500 dark:text-gray-400 py-6 text-center">
+                No exam types configured for this academic year yet. Add them
+                under Exams → Exam Types first.
+              </p>
+            ) : (
+              <div className="rounded-lg border border-gray-200 dark:border-border overflow-hidden">
+                <div className="grid grid-cols-[48px_minmax(140px,2fr)_110px_120px_130px_90px] gap-2 px-3 py-2 bg-gray-50 dark:bg-muted/40 text-[10px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">
+                  <span>Incl.</span>
+                  <span>Exam</span>
+                  <span>Kind</span>
+                  <span>Weight (%)</span>
+                  <span>Max marks</span>
+                  <span>Sort</span>
+                </div>
+                <div className="divide-y divide-gray-100 dark:divide-border">
+                  {rows.map((row) => {
+                    const disabled = !row.is_applicable;
+                    return (
+                      <div
+                        key={row.exam_type_id}
+                        className="grid grid-cols-[48px_minmax(140px,2fr)_110px_120px_130px_90px] gap-2 px-3 py-2 items-center"
+                      >
+                        <Checkbox
+                          checked={row.is_applicable}
+                          onCheckedChange={(v) =>
+                            onUpdateRow(row.exam_type_id, {
+                              is_applicable: Boolean(v),
+                            })
+                          }
+                        />
+                        <span
+                          className={`text-sm truncate ${
+                            disabled
+                              ? "text-gray-400 dark:text-gray-600"
+                              : "text-navy-900 dark:text-white"
+                          }`}
+                          title={row.exam_name}
+                        >
+                          {row.exam_name}
+                        </span>
+                        <Badge variant="outline" className="text-[10px] font-normal">
+                          {EXAM_KIND_LABEL[row.kind]}
+                        </Badge>
+                        <Input
+                          type="number"
+                          min={0}
+                          max={100}
+                          step="0.5"
+                          value={row.weightage}
+                          onChange={(e) =>
+                            onUpdateRow(row.exam_type_id, {
+                              weightage:
+                                e.target.value === ""
+                                  ? ""
+                                  : Number(e.target.value),
+                            })
+                          }
+                          disabled={disabled}
+                          placeholder="—"
+                          className="font-mono"
+                        />
+                        <Input
+                          type="number"
+                          min={0}
+                          step="1"
+                          value={row.max_marks_override}
+                          onChange={(e) =>
+                            onUpdateRow(row.exam_type_id, {
+                              max_marks_override:
+                                e.target.value === ""
+                                  ? ""
+                                  : Number(e.target.value),
+                            })
+                          }
+                          disabled={disabled}
+                          placeholder="(default)"
+                          className="font-mono"
+                        />
+                        <Input
+                          type="number"
+                          min={0}
+                          step="1"
+                          value={row.sort_order}
+                          onChange={(e) =>
+                            onUpdateRow(row.exam_type_id, {
+                              sort_order: Number(e.target.value) || 0,
+                            })
+                          }
+                          className="font-mono"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )
+          }
+        </SkeletonHandoff>
       </CardContent>
     </Card>
   );
