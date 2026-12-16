@@ -11,7 +11,7 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.82.0",
-    "@hookform/resolvers": "^5.2.2",
+    "@hookform/resolvers": "^7.0.16",
     "@nkps/shared": "workspace:*",
     "@react-pdf/renderer": "^4.5.1",
     "@supabase/ssr": "^0.10.0",
