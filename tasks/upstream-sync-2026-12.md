@@ -39,7 +39,11 @@ aborts if one of them is missing.
 
 Tested on a local Postgres 14 loaded from `supabase-schema.sql`: applies,
 applies again, and aborts cleanly on the wrong database and on a missing
-prerequisite. Not run against the live database.
+prerequisite.
+
+**Status: applied 2026-12-16** by the owner in the SQL editor, before the
+code was deployed; 133, 138, 141 and 904 verified live by read-only query. Until
+this branch is deployed, Clash Check on the live ERP fails to load.
 
 Expected NOTICE: 133 leaves `has_editor_feature` executable by anon because the
 Class Diary read policy has no `TO authenticated`. Harmless.
@@ -53,8 +57,8 @@ signed-in pass.
 
 ## 4. To do
 
-1. [ ] Merge and deploy.
-2. [ ] Then run the SQL file (133 closes views the old Clash Check screen reads).
+1. [ ] Merge and deploy (restores Clash Check).
+2. [x] Run the SQL file — 2026-12-16.
 3. [ ] Signed-in pass: Users (temporary passwords), Fees, Exams, Class Diary.
 4. [ ] Set the first super admin under Users & Access. Until then nobody at
        Murlipura can approve a fee refund.
