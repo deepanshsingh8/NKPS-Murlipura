@@ -1,21 +1,13 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createClient } from "@nkps/shared/lib/supabase/client";
-import { useUrlState } from "@nkps/shared/lib/hooks/use-url-state";
 import {
   Card,
   CardContent,
   CardHeader,
   CardTitle,
 } from "@nkps/shared/components/ui/card";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@nkps/shared/components/ui/select";
 import {
   Table,
   TableBody,
@@ -25,15 +17,20 @@ import {
   TableRow,
 } from "@nkps/shared/components/ui/table";
 import { Badge } from "@nkps/shared/components/ui/badge";
-import { AcademicSessionPicker } from "@nkps/shared/components/AcademicSessionPicker";
-import { useAcademicSession } from "@nkps/shared/lib/hooks/use-academic-session";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import { BarChart3, TrendingUp, Users, Award, Pencil } from "lucide-react";
 import Link from "next/link";
-import { formatClassName } from "@nkps/shared/lib/utils";
 import { computeGrade, type GradeBand } from "@/lib/grading";
-import type { Class, ExamType } from "@nkps/shared/types";
+import {
+  ExamPageHeader,
+  ExamScopeBar,
+  PickFirst,
+} from "@/components/exams/ExamPageHeader";
+import { useExamScope } from "@/components/exams/ExamScope";
+import { useCanOpen } from "@/components/exams/useCanOpen";
 import { HistoricalResultsImportDialog } from "@/components/HistoricalResultsImportDialog";
 import { gradeChip } from "@/lib/grades";
+import { Bone, TableBones } from "@/components/exams/Bones";
 
 interface SubjectBreakdown {
   subject_id: string;
@@ -56,63 +53,21 @@ interface ClassSummary {
 
 
 export default function AdminResultsPage() {
-  const [classes, setClasses] = useState<Class[]>([]);
-  const [examTypes, setExamTypes] = useState<ExamType[]>([]);
-  // Filter state lives in the URL so back-navigation restores it (UX-1).
-  const [selectedClassId, setSelectedClassId] = useUrlState("class_id");
+  const {
+    classId: selectedClassId,
+    examTypeId: selectedExamTypeId,
+    hrefWithScope,
+  } = useExamScope();
+  const canOpen = useCanOpen();
   const [gradeBands, setGradeBands] = useState<GradeBand[]>([]);
   const getGradeFromPct = (pct: number) =>
     computeGrade(pct, gradeBands) ?? "";
-  const [selectedExamTypeId, setSelectedExamTypeId] = useUrlState("exam_type_id");
 
   const [summary, setSummary] = useState<ClassSummary | null>(null);
   const [subjectBreakdown, setSubjectBreakdown] = useState<SubjectBreakdown[]>(
     []
   );
-  const [loading, setLoading] = useState(true);
   const [loadingData, setLoadingData] = useState(false);
-
-  // Fetch classes and exam types
-const session = useAcademicSession();
-  const sessionId = session.sessionId;
-
-    useEffect(() => {
-    async function fetchInitial() {
-      const supabase = createClient();
-
-      // Current academic year
-      // Classes and exam types are both year-scoped, so the results screen
-      // follows the session picker — that is what makes a previous year's
-      // marks reachable at all.
-      let yearQuery = supabase.from("academic_years").select("id");
-      yearQuery = sessionId
-        ? yearQuery.eq("id", sessionId)
-        : yearQuery.eq("is_current", true);
-      const { data: currentYear } = await yearQuery.maybeSingle();
-
-      if (currentYear) {
-        const { data: classesData } = await supabase
-          .from("classes")
-          .select("*, streams:stream_id(name)")
-          .eq("academic_year_id", currentYear.id)
-          .order("sort_order", { ascending: true });
-
-        if (classesData) setClasses(classesData);
-
-        const { data: examTypesData } = await supabase
-          .from("exam_types")
-          .select("*")
-          .eq("academic_year_id", currentYear.id)
-          .order("sort_order", { ascending: true });
-
-        if (examTypesData) setExamTypes(examTypesData);
-      }
-
-      setLoading(false);
-    }
-
-    fetchInitial();
-  }, [sessionId]);
 
   // Load the grade scale (override → default scholastic) for the selected
   // class so admin dashboards grade the same way report cards do.
@@ -158,10 +113,13 @@ const session = useAcademicSession();
   }, [selectedClassId]);
 
   // Fetch results data when class and exam type are selected
+  const latestLoad = useRef(0);
   const fetchResultsData = useCallback(async () => {
+    const load = ++latestLoad.current;
     if (!selectedClassId || !selectedExamTypeId) {
       setSummary(null);
       setSubjectBreakdown([]);
+      setLoadingData(false);
       return;
     }
 
@@ -176,6 +134,7 @@ const session = useAcademicSession();
       )
       .eq("class_id", selectedClassId)
       .eq("exam_type_id", selectedExamTypeId);
+    if (load !== latestLoad.current) return;
 
     if (!results || results.length === 0) {
       setSummary(null);
@@ -281,6 +240,7 @@ const session = useAcademicSession();
         .from("students")
         .select("id, full_name")
         .in("id", topIds);
+      if (load !== latestLoad.current) return;
 
       const nameMap = new Map<string, string>();
       for (const p of studentRecords ?? []) {
@@ -309,264 +269,231 @@ const session = useAcademicSession();
     fetchResultsData();
   }, [fetchResultsData]);
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="h-8 w-8 animate-spin rounded-full border-4 border-navy-900 dark:border-white border-t-transparent" />
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-6">
-      <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div>
-          <h1 className="font-heading text-2xl font-bold text-navy-900 dark:text-white">
-            Results Overview
-          </h1>
-          <p className="text-gray-500 dark:text-gray-400 mt-1">
-            View class-wise performance summary and subject breakdown.
-          </p>
-        </div>
-        <div className="flex items-center gap-2 flex-wrap">
-          <AcademicSessionPicker state={session} />
-          <HistoricalResultsImportDialog />
-          <Link
-            href={
-              selectedClassId && selectedExamTypeId
-                ? `/exams/results/edit?class_id=${encodeURIComponent(selectedClassId)}&exam_type_id=${encodeURIComponent(selectedExamTypeId)}`
-                : "/exams/results/edit"
-            }
-            className="inline-flex items-center gap-1.5 rounded-lg border border-input bg-white dark:bg-card px-3 py-2 text-sm hover:bg-gray-50 dark:hover:bg-gray-900/40 transition-colors"
-          >
-            <Pencil className="h-4 w-4" />
-            Edit student results
-          </Link>
-        </div>
-      </div>
-
-      {/* Filters */}
-      <Card className="bg-white dark:bg-card rounded-2xl">
-        <CardContent className="pt-6">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div className="space-y-2">
-              <label className="text-sm font-medium text-navy-900 dark:text-white">Class</label>
-              <Select
-                value={selectedClassId}
-                items={classes.map((cls) => ({ value: cls.id, label: formatClassName(cls) }))}
-                onValueChange={(val) => val && setSelectedClassId(val)}
+      <ExamPageHeader
+        title="Results"
+        description="How a class did in an exam: averages, pass rate, top students and each subject."
+        actions={
+          <>
+            <HistoricalResultsImportDialog />
+            {canOpen("/exams/results/edit") && (
+              <Link
+                href={hrefWithScope("/exams/results/edit")}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-input bg-white dark:bg-card px-3 py-2 text-sm hover:bg-gray-50 dark:hover:bg-gray-900/40 transition-colors"
               >
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder="Select class" />
-                </SelectTrigger>
-                <SelectContent>
-                  {classes.map((cls) => (
-                    <SelectItem key={cls.id} value={cls.id} label={formatClassName(cls)}>
-                      {formatClassName(cls)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+                <Pencil className="h-4 w-4" />
+                Edit student marks
+              </Link>
+            )}
+          </>
+        }
+      />
+      <ExamScopeBar />
 
-            <div className="space-y-2">
-              <label className="text-sm font-medium text-navy-900 dark:text-white">
-                Exam Type
-              </label>
-              <Select
-                value={selectedExamTypeId}
-                items={examTypes.map((et) => ({ value: et.id, label: et.name }))}
-                onValueChange={(val) => val && setSelectedExamTypeId(val)}
-              >
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder="Select exam type" />
-                </SelectTrigger>
-                <SelectContent>
-                  {examTypes.map((et) => (
-                    <SelectItem key={et.id} value={et.id} label={et.name}>
-                      {et.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+      {!(selectedClassId && selectedExamTypeId) && (
+        <PickFirst>Pick a class and an exam to see its results.</PickFirst>
+      )}
+
+      <SkeletonHandoff loading={loadingData} skeleton={<SummaryBones />}>
+        {() => (
+          <div className="space-y-6">
+            {selectedClassId &&
+              selectedExamTypeId &&
+              !summary && (
+                <Card className="bg-white dark:bg-card rounded-2xl">
+                  <CardContent className="flex items-center justify-center py-16">
+                    <div className="text-center text-gray-400 dark:text-gray-500">
+                      <BarChart3 className="h-10 w-10 mx-auto mb-3 opacity-50" />
+                      <p className="text-sm">
+                        No results found for this combination
+                      </p>
+                    </div>
+                  </CardContent>
+                </Card>
+              )}
+
+            {/* Summary Cards */}
+            {summary && (
+              <>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                  <Card className="bg-white dark:bg-card rounded-2xl">
+                    <CardHeader>
+                      <CardTitle className="flex items-center gap-2 text-navy-900 dark:text-white text-base">
+                        <TrendingUp className="h-5 w-5 text-gold-500" />
+                        Average Performance
+                      </CardTitle>
+                    </CardHeader>
+                    <CardContent>
+                      <p className="text-3xl font-bold text-navy-900 dark:text-white">
+                        {summary.avg_percentage}%
+                      </p>
+                      <Badge
+                        className={`mt-2 text-xs ${gradeChip(getGradeFromPct(summary.avg_percentage))}`}
+                      >
+                        Grade {getGradeFromPct(summary.avg_percentage)}
+                      </Badge>
+                    </CardContent>
+                  </Card>
+
+                  <Card className="bg-white dark:bg-card rounded-2xl">
+                    <CardHeader>
+                      <CardTitle className="flex items-center gap-2 text-navy-900 dark:text-white text-base">
+                        <Users className="h-5 w-5 text-gold-500" />
+                        Pass Rate
+                      </CardTitle>
+                    </CardHeader>
+                    <CardContent>
+                      <p className="text-3xl font-bold text-navy-900 dark:text-white">
+                        {summary.pass_percentage}%
+                      </p>
+                      <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
+                        {summary.total_students} students evaluated
+                      </p>
+                    </CardContent>
+                  </Card>
+
+                  <Card className="bg-white dark:bg-card rounded-2xl">
+                    <CardHeader>
+                      <CardTitle className="flex items-center gap-2 text-navy-900 dark:text-white text-base">
+                        <Award className="h-5 w-5 text-gold-500" />
+                        Top Performers
+                      </CardTitle>
+                    </CardHeader>
+                    <CardContent>
+                      <div className="space-y-1.5">
+                        {summary.top_performers.slice(0, 3).map((tp, i) => (
+                          <div
+                            key={i}
+                            className="flex items-center justify-between text-sm"
+                          >
+                            <span className="text-navy-900 dark:text-white truncate mr-2">
+                              {i + 1}. {tp.name}
+                            </span>
+                            <Badge
+                              className={`text-xs shrink-0 ${gradeChip(getGradeFromPct(tp.percentage))}`}
+                            >
+                              {tp.percentage}%
+                            </Badge>
+                          </div>
+                        ))}
+                        {summary.top_performers.length === 0 && (
+                          <p className="text-sm text-gray-400 dark:text-gray-500">No data</p>
+                        )}
+                      </div>
+                    </CardContent>
+                  </Card>
+                </div>
+
+                {/* Subject Breakdown */}
+                <Card className="bg-white dark:bg-card rounded-2xl">
+                  <CardHeader>
+                    <CardTitle className="text-navy-900 dark:text-white">
+                      Subject-wise Breakdown
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    {subjectBreakdown.length === 0 ? (
+                      <p className="text-center text-gray-400 dark:text-gray-500 py-8">
+                        No subject data available
+                      </p>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <Table>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead>Subject</TableHead>
+                              <TableHead className="text-center">
+                                Avg Marks
+                              </TableHead>
+                              <TableHead className="text-center">
+                                Max Marks
+                              </TableHead>
+                              <TableHead className="text-center">
+                                Avg %
+                              </TableHead>
+                              <TableHead className="text-center">
+                                Pass %
+                              </TableHead>
+                              <TableHead className="text-center">Grade</TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {subjectBreakdown.map((sub) => (
+                              <TableRow key={sub.subject_id}>
+                                <TableCell className="font-medium">
+                                  {sub.subject_name}
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  {sub.avg_marks}
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  {sub.max_marks}
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  {sub.avg_percentage}%
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  <span
+                                    className={
+                                      sub.pass_percentage >= 80
+                                        ? "text-green-600 dark:text-green-400"
+                                        : sub.pass_percentage >= 60
+                                          ? "text-amber-600"
+                                          : "text-red-600"
+                                    }
+                                  >
+                                    {sub.pass_percentage}%
+                                  </span>
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  <Badge
+                                    className={`text-xs ${gradeChip(getGradeFromPct(sub.avg_percentage))}`}
+                                  >
+                                    {getGradeFromPct(sub.avg_percentage)}
+                                  </Badge>
+                                </TableCell>
+                              </TableRow>
+                            ))}
+                          </TableBody>
+                        </Table>
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              </>
+            )}
           </div>
+        )}
+      </SkeletonHandoff>
+    </div>
+  );
+}
+
+function SummaryBones() {
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+        {Array.from({ length: 3 }, (_, i) => (
+          <Card key={i} className="bg-white dark:bg-card rounded-2xl">
+            <CardHeader>
+              <Bone className="h-5 w-40" />
+            </CardHeader>
+            <CardContent className="space-y-2">
+              <Bone className="h-9 w-24" />
+              <Bone className="h-5 w-32" />
+            </CardContent>
+          </Card>
+        ))}
+      </div>
+      <Card className="bg-white dark:bg-card rounded-2xl">
+        <CardHeader>
+          <Bone className="h-5 w-48" />
+        </CardHeader>
+        <CardContent>
+          <TableBones columns={6} />
         </CardContent>
       </Card>
-
-      {/* Loading / Empty state */}
-      {loadingData && (
-        <div className="flex items-center justify-center py-12">
-          <div className="h-8 w-8 animate-spin rounded-full border-4 border-navy-900 dark:border-white border-t-transparent" />
-        </div>
-      )}
-
-      {!loadingData &&
-        selectedClassId &&
-        selectedExamTypeId &&
-        !summary && (
-          <Card className="bg-white dark:bg-card rounded-2xl">
-            <CardContent className="flex items-center justify-center py-16">
-              <div className="text-center text-gray-400 dark:text-gray-500">
-                <BarChart3 className="h-10 w-10 mx-auto mb-3 opacity-50" />
-                <p className="text-sm">
-                  No results found for this combination
-                </p>
-              </div>
-            </CardContent>
-          </Card>
-        )}
-
-      {/* Summary Cards */}
-      {summary && !loadingData && (
-        <>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            <Card className="bg-white dark:bg-card rounded-2xl">
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2 text-navy-900 dark:text-white text-base">
-                  <TrendingUp className="h-5 w-5 text-gold-500" />
-                  Average Performance
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                <p className="text-3xl font-bold text-navy-900 dark:text-white">
-                  {summary.avg_percentage}%
-                </p>
-                <Badge
-                  className={`mt-2 text-xs ${gradeChip(getGradeFromPct(summary.avg_percentage))}`}
-                >
-                  Grade {getGradeFromPct(summary.avg_percentage)}
-                </Badge>
-              </CardContent>
-            </Card>
-
-            <Card className="bg-white dark:bg-card rounded-2xl">
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2 text-navy-900 dark:text-white text-base">
-                  <Users className="h-5 w-5 text-gold-500" />
-                  Pass Rate
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                <p className="text-3xl font-bold text-navy-900 dark:text-white">
-                  {summary.pass_percentage}%
-                </p>
-                <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
-                  {summary.total_students} students evaluated
-                </p>
-              </CardContent>
-            </Card>
-
-            <Card className="bg-white dark:bg-card rounded-2xl">
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2 text-navy-900 dark:text-white text-base">
-                  <Award className="h-5 w-5 text-gold-500" />
-                  Top Performers
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                <div className="space-y-1.5">
-                  {summary.top_performers.slice(0, 3).map((tp, i) => (
-                    <div
-                      key={i}
-                      className="flex items-center justify-between text-sm"
-                    >
-                      <span className="text-navy-900 dark:text-white truncate mr-2">
-                        {i + 1}. {tp.name}
-                      </span>
-                      <Badge
-                        className={`text-xs shrink-0 ${gradeChip(getGradeFromPct(tp.percentage))}`}
-                      >
-                        {tp.percentage}%
-                      </Badge>
-                    </div>
-                  ))}
-                  {summary.top_performers.length === 0 && (
-                    <p className="text-sm text-gray-400 dark:text-gray-500">No data</p>
-                  )}
-                </div>
-              </CardContent>
-            </Card>
-          </div>
-
-          {/* Subject Breakdown */}
-          <Card className="bg-white dark:bg-card rounded-2xl">
-            <CardHeader>
-              <CardTitle className="text-navy-900 dark:text-white">
-                Subject-wise Breakdown
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              {subjectBreakdown.length === 0 ? (
-                <p className="text-center text-gray-400 dark:text-gray-500 py-8">
-                  No subject data available
-                </p>
-              ) : (
-                <div className="overflow-x-auto">
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>Subject</TableHead>
-                        <TableHead className="text-center">
-                          Avg Marks
-                        </TableHead>
-                        <TableHead className="text-center">
-                          Max Marks
-                        </TableHead>
-                        <TableHead className="text-center">
-                          Avg %
-                        </TableHead>
-                        <TableHead className="text-center">
-                          Pass %
-                        </TableHead>
-                        <TableHead className="text-center">Grade</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {subjectBreakdown.map((sub) => (
-                        <TableRow key={sub.subject_id}>
-                          <TableCell className="font-medium">
-                            {sub.subject_name}
-                          </TableCell>
-                          <TableCell className="text-center">
-                            {sub.avg_marks}
-                          </TableCell>
-                          <TableCell className="text-center">
-                            {sub.max_marks}
-                          </TableCell>
-                          <TableCell className="text-center">
-                            {sub.avg_percentage}%
-                          </TableCell>
-                          <TableCell className="text-center">
-                            <span
-                              className={
-                                sub.pass_percentage >= 80
-                                  ? "text-green-600 dark:text-green-400"
-                                  : sub.pass_percentage >= 60
-                                    ? "text-amber-600"
-                                    : "text-red-600"
-                              }
-                            >
-                              {sub.pass_percentage}%
-                            </span>
-                          </TableCell>
-                          <TableCell className="text-center">
-                            <Badge
-                              className={`text-xs ${gradeChip(getGradeFromPct(sub.avg_percentage))}`}
-                            >
-                              {getGradeFromPct(sub.avg_percentage)}
-                            </Badge>
-                          </TableCell>
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
-                </div>
-              )}
-            </CardContent>
-          </Card>
-        </>
-      )}
     </div>
   );
 }

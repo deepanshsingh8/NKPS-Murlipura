@@ -50,10 +50,13 @@ import {
   resolveBillingCutoff,
   resolveEffectiveFeeLines,
   resolveStudentType,
+  isTransportPayment,
   settledAmount,
   type BillableEnrollment,
   type StopFeeLookup,
+  sessionMonths,
 } from "./fees";
+import { loadTransportPeriods } from "./transport-history";
 
 /**
  * Enrollment columns the fee maths needs regardless of which fee field was
@@ -61,6 +64,8 @@ import {
  * sheet still reads the narrow set.
  */
 const FEE_ENROLLMENT_COLUMNS = [
+  // The enrollment's transport history (migration 140) is keyed by its id.
+  "id",
   "stream_id",
   "has_transport",
   "bus_stop_id",
@@ -405,7 +410,7 @@ export async function runStudentReport(
         admin
           .from("fee_payments")
           .select(
-            "student_id, fee_structure_id, amount_paid, waiver_amount, refund_amount, status, payment_date, receipt_number"
+            "student_id, fee_structure_id, bus_stop_id, amount_paid, waiver_amount, refund_amount, status, payment_date, receipt_number"
           )
           .eq("academic_year_id", sessionInfo.id)
           .order("id", { ascending: true })
@@ -439,6 +444,7 @@ export async function runStudentReport(
     interface PayRow {
       student_id: string;
       fee_structure_id: string | null;
+      bus_stop_id: string | null;
       amount_paid: number | string;
       waiver_amount: number | string | null;
       refund_amount: number | string | null;
@@ -453,6 +459,14 @@ export async function runStudentReport(
       list.push(row);
       paymentsByStudent.set(row.student_id, list);
     }
+
+    // Transport histories: each month's bus fee at the stop the student was
+    // on, and the months ridden by those who have since left the bus.
+    const periodsByEnrollment = await loadTransportPeriods(admin, {
+      academicYearId: sessionInfo.id,
+    });
+    const allStopFees = Array.from(stopFeesByStop.values()).flat();
+    const monthList = sessionMonths(sessionInfo.start_date, sessionInfo.end_date);
 
     for (const raw of enrollments) {
       const e = raw as unknown as Record<string, unknown>;
@@ -478,7 +492,13 @@ export async function runStudentReport(
           "both") as TransportDirection,
         feeOverride:
           e.transport_fee_override != null ? Number(e.transport_fee_override) : null,
-        stopFees: busStopId ? stopFeesByStop.get(busStopId) ?? [] : [],
+        stopFees: [
+          ...(busStopId ? stopFeesByStop.get(busStopId) ?? [] : []),
+          ...allStopFees.filter((f) => f.bus_stop_id !== busStopId),
+        ],
+        transportPeriods: periodsByEnrollment.get(e.id as string) ?? null,
+        sessionMonthList: monthList,
+        admissionDate: (student.admission_date as string | null) ?? null,
       });
 
       // Leavers stop being billed on their leaving date. A report run over
@@ -497,6 +517,21 @@ export async function runStudentReport(
       // settledAmount() nets off refunds — a refunded receipt must not still
       // read as money received.
       const paid = payments.reduce((sum, p) => sum + settledAmount(p), 0);
+      // The balance is struck head by head, as computeDuesBreakdown strikes
+      // it: tuition paid ahead does not settle an unpaid bus fee.
+      const balanceOf = (transport: boolean) =>
+        Math.max(
+          0,
+          lines
+            .filter((l) => (l.kind === "transport_stop") === transport)
+            .reduce(
+              (sum, l) => sum + amountBilledToDate(l, billedTo, sessionInfo.start_date),
+              0
+            ) -
+            payments
+              .filter((p) => isTransportPayment(p) === transport)
+              .reduce((sum, p) => sum + settledAmount(p), 0)
+        );
       const waived = payments.reduce(
         (sum, p) => sum + Number(p.waiver_amount ?? 0),
         0
@@ -512,7 +547,7 @@ export async function runStudentReport(
       feesByStudent.set(studentId, {
         billed: Math.round(billed),
         paid: Math.round(paid),
-        balance: Math.max(0, Math.round(billed - paid)),
+        balance: Math.round(balanceOf(false) + balanceOf(true)),
         waived: Math.round(waived),
         lastPaymentDate: latest?.payment_date ?? null,
         lastReceiptNo: latest?.receipt_number ?? null,

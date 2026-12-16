@@ -18,6 +18,8 @@ import { readFileSync } from "node:fs";
 const SIDEBARS = [
   "apps/erp/src/components/ErpSidebar.tsx",
   "apps/erp/src/components/portal/TeacherSidebar.tsx",
+  // The exam screens are tabs rather than sidebar rows; they are listed here.
+  "apps/erp/src/lib/exam-nav.ts",
 ];
 const REGISTRY = "packages/shared/src/lib/guide/screens.ts";
 

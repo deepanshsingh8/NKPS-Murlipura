@@ -5,6 +5,7 @@ import { adminFetch, adminPatch } from "@nkps/shared/lib/admin-api";
 import { Button } from "@nkps/shared/components/ui/button";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
+import { useUnsavedChanges } from "@/components/exams/ExamScope";
 import type {
   ResultMaster,
   ResultMasterGraceCondition,
@@ -219,6 +220,7 @@ export function AdvancedTab({
   );
 
   const anyDirty = weightageDirty || masterDirty;
+  useUnsavedChanges(anyDirty);
 
   // ---------------------------------------------------------------------------
   // Handlers

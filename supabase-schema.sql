@@ -294,11 +294,15 @@ CREATE TABLE profiles (
   avatar_url text,
   is_active boolean DEFAULT true,
   must_change_password boolean DEFAULT false,
+  -- Admin who may refund fee payments directly and approve refund requests
+  -- (migration 135). Set only through /api/users; cleared when role leaves admin.
+  is_super_admin boolean NOT NULL DEFAULT false,
   teacher_id uuid REFERENCES teachers(id) ON DELETE SET NULL,
   student_id uuid REFERENCES students(id) ON DELETE SET NULL,
   parent_id uuid REFERENCES parents(id) ON DELETE SET NULL,
   created_at timestamptz DEFAULT now(),
-  updated_at timestamptz DEFAULT now()
+  updated_at timestamptz DEFAULT now(),
+  CONSTRAINT profiles_super_admin_is_admin CHECK (NOT is_super_admin OR role = 'admin')
 );
 
 -- 2g. Subjects
@@ -898,10 +902,18 @@ CREATE OR REPLACE TRIGGER on_auth_user_created
 -- Guard: a regular authenticated user (parent/student/teacher editing their own
 -- profile row) must not change privileged columns. Service role and admins
 -- bypass. Prevents the self-promote-to-admin escalation. (migration 061)
+-- is_super_admin is stricter: only the service role may change it, so no
+-- admin session can promote itself from a client. (migration 135)
 CREATE OR REPLACE FUNCTION public.guard_profile_privileged_cols()
 RETURNS TRIGGER AS $$
 BEGIN
-  IF auth.role() = 'service_role' OR public.get_user_role() = 'admin' THEN
+  IF auth.role() = 'service_role' THEN
+    RETURN NEW;
+  END IF;
+  IF NEW.is_super_admin IS DISTINCT FROM OLD.is_super_admin THEN
+    RAISE EXCEPTION 'is_super_admin may only be changed through the server';
+  END IF;
+  IF public.get_user_role() = 'admin' THEN
     RETURN NEW;
   END IF;
   IF NEW.role                  IS DISTINCT FROM OLD.role
@@ -915,6 +927,18 @@ BEGIN
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- Only an admin can be a super admin: clear the flag when the role leaves
+-- 'admin' (migration 135). The CHECK on the table is the backstop.
+CREATE OR REPLACE FUNCTION public.sync_profile_super_admin()
+RETURNS TRIGGER AS $$
+BEGIN
+  IF NEW.role IS DISTINCT FROM 'admin' THEN
+    NEW.is_super_admin := false;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
 
 -- Enforce role ↔ link consistency (migration 068). Composes with the guard
 -- above: that one decides WHO may change role/link columns; this one decides
@@ -1260,9 +1284,9 @@ CREATE POLICY "Staff can update contact submissions"
   USING (public.get_user_role() IN ('admin', 'staff'))
   WITH CHECK (public.get_user_role() IN ('admin', 'staff'));
 
-CREATE POLICY "Service role can insert contact submissions"
-  ON contact_submissions FOR INSERT
-  WITH CHECK (true);
+-- No INSERT policy: the website's /api/contact inserts with the service role,
+-- which ignores RLS. A public INSERT policy only let anyone skip that route's
+-- validation and rate limit (dropped in migration 127).
 
 -- Site Media
 ALTER TABLE site_media ENABLE ROW LEVEL SECURITY;
@@ -1307,10 +1331,11 @@ ALTER TABLE staff_members ENABLE ROW LEVEL SECURITY;
 -- (date_of_birth, address, phone, email, license_number). The public staff
 -- directory reads the `public_staff_directory` view instead — defined at the
 -- end of this file.
-CREATE POLICY "Authenticated can read staff members"
-  ON staff_members FOR SELECT
-  TO authenticated
-  USING (true);
+-- migration-128: staff roles only (phone, address, DOB, licence live here).
+-- The parent transport screen gets the driver's name from staff_display_names().
+CREATE POLICY "staff_members_select_staff"
+  ON staff_members FOR SELECT TO authenticated
+  USING ((SELECT public.get_user_role()) IN ('admin', 'editor', 'staff', 'teacher'));
 
 CREATE POLICY "Staff can insert staff members"
   ON staff_members FOR INSERT TO authenticated
@@ -1431,6 +1456,11 @@ CREATE TRIGGER guard_profile_privileged_cols
   BEFORE UPDATE ON profiles
   FOR EACH ROW EXECUTE FUNCTION public.guard_profile_privileged_cols();
 
+-- Super-admin ↔ role sync (migration 135).
+CREATE TRIGGER sync_profile_super_admin
+  BEFORE INSERT OR UPDATE OF role, is_super_admin ON profiles
+  FOR EACH ROW EXECUTE FUNCTION public.sync_profile_super_admin();
+
 -- Role↔link integrity (migration 068): fires on INSERT and on role/link changes.
 CREATE TRIGGER enforce_profile_role_link
   BEFORE INSERT OR UPDATE ON profiles
@@ -1457,10 +1487,13 @@ ALTER TABLE teachers ENABLE ROW LEVEL SECURITY;
 -- migration-098: authenticated-only. This policy previously read
 -- `USING (true)` with no TO clause, which includes anon — exposing
 -- aadhar_number, date_of_birth, address, phone and email to the internet.
-CREATE POLICY "Authenticated can read teachers"
-  ON teachers FOR SELECT
-  TO authenticated
-  USING (true);
+--
+-- migration-128: staff roles only. `TO authenticated USING (true)` still let
+-- every parent and student read the same columns. Portal screens that need a
+-- teacher's name call teacher_display_names() instead.
+CREATE POLICY "teachers_select_staff"
+  ON teachers FOR SELECT TO authenticated
+  USING ((SELECT public.get_user_role()) IN ('admin', 'editor', 'staff', 'teacher'));
 
 CREATE POLICY "Admins can insert teachers"
   ON teachers FOR INSERT
@@ -1887,8 +1920,11 @@ CREATE POLICY "Students can read own payment orders"
 -- ── Timetable Periods ──────────────────────────────────────────────────────
 ALTER TABLE timetable_periods ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY "Public can read timetable periods"
+-- Signed-in users only (migration 136): the anon key must not enumerate the
+-- school's schedule, rooms and teacher ids. Every reader is logged in.
+CREATE POLICY "Signed-in users can read timetable periods"
   ON timetable_periods FOR SELECT
+  TO authenticated
   USING (true);
 
 CREATE POLICY "Admins can insert timetable periods"
@@ -2291,13 +2327,19 @@ CREATE INDEX IF NOT EXISTS idx_student_remarks_exam ON student_remarks(exam_type
 
 ALTER TABLE student_remarks ENABLE ROW LEVEL SECURITY;
 
+-- Publish-gated (migration 136): a remark is visible to the family once any
+-- result for that (student, exam) is published — the report card's own switch.
 DROP POLICY IF EXISTS "Students read own remarks" ON student_remarks;
 CREATE POLICY "Students read own remarks"
   ON student_remarks FOR SELECT
   TO authenticated
   USING (
-    student_id IN (
-      SELECT student_id FROM profiles WHERE id = auth.uid() AND student_id IS NOT NULL
+    student_id = public.get_my_student_id()
+    AND EXISTS (
+      SELECT 1 FROM public.results r
+      WHERE r.student_id = student_remarks.student_id
+        AND r.exam_type_id = student_remarks.exam_type_id
+        AND r.is_published = true
     )
   );
 
@@ -2306,11 +2348,12 @@ CREATE POLICY "Parents read linked children remarks"
   ON student_remarks FOR SELECT
   TO authenticated
   USING (
-    student_id IN (
-      SELECT sp.student_id
-      FROM student_parents sp
-      JOIN profiles p ON p.parent_id = sp.parent_id
-      WHERE p.id = auth.uid()
+    student_id IN (SELECT public.get_my_children_ids())
+    AND EXISTS (
+      SELECT 1 FROM public.results r
+      WHERE r.student_id = student_remarks.student_id
+        AND r.exam_type_id = student_remarks.exam_type_id
+        AND r.is_published = true
     )
   );
 
@@ -3783,18 +3826,21 @@ CREATE POLICY "Admins manage school_meeting_counts"
   );
 
 DROP POLICY IF EXISTS "Teachers manage school_meeting_counts for own classes" ON school_meeting_counts;
+-- migration-127: this used to be granted to PUBLIC with `class_id IS NULL OR
+-- …`, which let anon write every school-wide row. School-wide (NULL) rows are
+-- admin / ptm_notes-editor configuration, as /api/school-meeting-counts says.
 CREATE POLICY "Teachers manage school_meeting_counts for own classes"
-  ON school_meeting_counts FOR ALL
+  ON school_meeting_counts FOR ALL TO authenticated
   USING (
-    -- Year-wide / school-wide rows (class_id NULL) allowed for any teacher
-    -- since they reflect institution-level meeting totals.
-    class_id IS NULL
-    OR class_id IN (SELECT public.get_my_class_ids())
+    (SELECT public.get_user_role()) = 'teacher'
+    AND class_id IN (SELECT public.get_my_class_ids())
   )
   WITH CHECK (
-    class_id IS NULL
-    OR class_id IN (SELECT public.get_my_class_ids())
+    (SELECT public.get_user_role()) = 'teacher'
+    AND class_id IN (SELECT public.get_my_class_ids())
   );
+-- (The ptm_notes-editor policy is at the end of the file, in the migration-127
+-- section: it needs has_editor_capability(), which is defined later.)
 -- Migration 027: PTM Format templates (Phase 6 Chunk C).
 --
 -- Admin-configurable template for the printable handout given to parents
@@ -4016,6 +4062,14 @@ CREATE POLICY "Parents read supplementary_attempts for own children"
   ON supplementary_attempts FOR SELECT
   USING (student_id IN (SELECT public.get_my_children_ids()));
 
+-- Students too (migration 136) — otherwise a final result computed on the
+-- student's own session ignores a passed re-test the parent's includes.
+DROP POLICY IF EXISTS "Students read own supplementary_attempts" ON supplementary_attempts;
+CREATE POLICY "Students read own supplementary_attempts"
+  ON supplementary_attempts FOR SELECT
+  TO authenticated
+  USING (student_id = public.get_my_student_id());
+
 -- ============================================
 -- TEACHER ABSENCES + SUBSTITUTIONS (migration 094)
 -- (mirrored from scripts/migrations/erp/migration-094-teacher-substitutions.sql)
@@ -4102,6 +4156,21 @@ CREATE POLICY "Admins manage teacher_absences"
   USING (public.get_user_role() = 'admin')
   WITH CHECK (public.get_user_role() = 'admin');
 
+-- The teachers named on an absence may read it (migration 136): the absent
+-- teacher, and whoever is covering one of its periods.
+DROP POLICY IF EXISTS "Teachers read own absences" ON teacher_absences;
+CREATE POLICY "Teachers read own absences"
+  ON teacher_absences FOR SELECT
+  TO authenticated
+  USING (
+    teacher_id = public.get_my_teacher_id()
+    OR EXISTS (
+      SELECT 1 FROM public.substitutions s
+      WHERE s.absence_id = teacher_absences.id
+        AND s.substitute_teacher_id = public.get_my_teacher_id()
+    )
+  );
+
 ALTER TABLE substitutions ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "Admins manage substitutions" ON substitutions;
@@ -4109,6 +4178,27 @@ CREATE POLICY "Admins manage substitutions"
   ON substitutions FOR ALL
   USING (public.get_user_role() = 'admin')
   WITH CHECK (public.get_user_role() = 'admin');
+
+-- Either side of the swap may read it (migration 136); writes stay admin.
+-- The absence → teacher lookup is a SECURITY DEFINER function: a plain
+-- sub-select would re-enter teacher_absences' RLS, whose policy reads
+-- substitutions, and Postgres would refuse the recursion.
+CREATE OR REPLACE FUNCTION public.absence_teacher_id(p_absence_id uuid)
+RETURNS uuid AS $$
+  SELECT teacher_id FROM public.teacher_absences WHERE id = p_absence_id;
+$$ LANGUAGE sql SECURITY DEFINER STABLE SET search_path = public, pg_temp;
+
+REVOKE EXECUTE ON FUNCTION public.absence_teacher_id(uuid) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.absence_teacher_id(uuid) TO authenticated;
+
+DROP POLICY IF EXISTS "Teachers read own substitutions" ON substitutions;
+CREATE POLICY "Teachers read own substitutions"
+  ON substitutions FOR SELECT
+  TO authenticated
+  USING (
+    substitute_teacher_id = public.get_my_teacher_id()
+    OR public.absence_teacher_id(absence_id) = public.get_my_teacher_id()
+  );
 
 -- ═══════════════════════════════════════════════════════════════════════════
 -- Migration 034 — exam_schedules timezone documentation
@@ -4783,12 +4873,12 @@ SELECT 'hero_slider', E'Best CBSE School\nin Jaipur', 'Empowering young minds wi
 WHERE NOT EXISTS (SELECT 1 FROM section_cards WHERE section='hero_slider');
 
 INSERT INTO section_cards (section, title, subtitle, cta_text, cta_link, image_url, sort_order, is_active, is_default, default_snapshot)
-SELECT 'hero_slider', E'Excellence in\nCBSE Education', 'CBSE affiliated institution nurturing 20,000+ students across Jaipur',
+SELECT 'hero_slider', E'Excellence in\nCBSE Education', 'CBSE affiliated school — part of the 4,000-strong NKPS family',
   'Learn More', '/about',
   COALESCE((SELECT current_url FROM site_media WHERE slot='hero_slide_2'), '/images/hero/campus-2.avif'),
   1, true, true,
   jsonb_build_object('title', E'Excellence in\nCBSE Education',
-    'subtitle','CBSE affiliated institution nurturing 20,000+ students across Jaipur',
+    'subtitle','CBSE affiliated school — part of the 4,000-strong NKPS family',
     'cta_text','Learn More','cta_link','/about','image_url','/images/hero/campus-2.avif')
 WHERE NOT EXISTS (SELECT 1 FROM section_cards WHERE section='hero_slider');
 
@@ -6225,8 +6315,7 @@ COMMENT ON COLUMN report_presets.created_by IS
 CREATE INDEX IF NOT EXISTS idx_fee_payments_academic_year_id
   ON fee_payments(academic_year_id);
 
-CREATE INDEX IF NOT EXISTS idx_class_tests_class_id
-  ON class_tests(class_id);
+-- (idx_class_tests_class_id duplicated idx_class_tests_class; dropped in 127.)
 CREATE INDEX IF NOT EXISTS idx_class_tests_subject_id
   ON class_tests(subject_id);
 
@@ -6239,8 +6328,8 @@ CREATE INDEX IF NOT EXISTS idx_timetable_periods_subject_id
 CREATE INDEX IF NOT EXISTS idx_exam_schedules_subject_id
   ON exam_schedules(subject_id);
 
-CREATE INDEX IF NOT EXISTS idx_student_enrollments_stream_id
-  ON student_enrollments(stream_id);
+-- (idx_student_enrollments_stream_id duplicated idx_student_enrollments_stream;
+--  dropped in 127.)
 
 CREATE INDEX IF NOT EXISTS idx_marksheet_publications_exam_type_id
   ON marksheet_publications(exam_type_id);
@@ -7187,6 +7276,9 @@ COMMENT ON COLUMN fee_payments.source_receipt_no IS
   'schedule changes), so it is the idempotency key for the day-book importer '
   'and the number the office searches by.';
 
+-- Superseded by migration 141 (below), which adds the month so one old
+-- receipt can settle several bus months. Kept here as the historical shape;
+-- the 141 block drops and recreates it.
 CREATE UNIQUE INDEX IF NOT EXISTS fee_payments_source_receipt_unique
   ON fee_payments (
     academic_year_id,
@@ -8045,3 +8137,1376 @@ ON CONFLICT (id) DO UPDATE
       file_size_limit = EXCLUDED.file_size_limit,
       allowed_mime_types = EXCLUDED.allowed_mime_types;
 
+
+
+-- ============================================================================
+-- MIGRATION 127 — close what the anon key could reach
+-- Mirrors scripts/migrations/cross/migration-127-close-anon-exposure.sql
+-- ============================================================================
+-- Views run with their OWNER's rights (bypassing RLS) unless security_invoker,
+-- Supabase's default privileges GRANT ALL on every new view to anon and
+-- authenticated, and a single-table view is auto-updatable. So every view in
+-- `public` must say who may read it — see the "Views" rule in CLAUDE.md.
+
+-- ── 1. Views ────────────────────────────────────────────────────────────────
+REVOKE ALL ON public.teachers_needing_review FROM anon, authenticated;
+REVOKE ALL ON public.profile_link_health     FROM anon, authenticated;
+ALTER VIEW public.teachers_needing_review SET (security_invoker = true);
+ALTER VIEW public.profile_link_health     SET (security_invoker = true);
+
+-- Stays owner-rights on purpose (anon cannot read staff_members), but read-only.
+REVOKE ALL ON public.public_staff_directory FROM anon, authenticated;
+GRANT SELECT ON public.public_staff_directory TO anon, authenticated;
+
+-- The two diagnostic timetable views were already revoked from anon; make the
+-- same true of authenticated. Both are read with the service role.
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER
+  ON public.timetable_teacher_clashes, public.timetable_assignment_drift
+  FROM anon, authenticated;
+
+-- ── 4. Functions that should not be RPC endpoints ───────────────────────────
+REVOKE EXECUTE ON FUNCTION public.bump_rate_limit(text, integer, integer)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.bump_rate_limit(text, integer, integer)
+  TO service_role;
+
+REVOKE EXECUTE ON FUNCTION public.handle_new_user()             FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.guard_profile_privileged_cols() FROM PUBLIC, anon, authenticated;
+DO $$
+BEGIN
+  IF to_regprocedure('public.rls_auto_enable()') IS NOT NULL THEN
+    EXECUTE 'REVOKE EXECUTE ON FUNCTION public.rls_auto_enable() FROM PUBLIC, anon, authenticated';
+  END IF;
+END $$;
+
+-- ── 5. Name-only lookups for the portals (policy change is migration 128) ──
+-- Names only, for the portal screens that label a period or a bus.
+CREATE OR REPLACE FUNCTION public.teacher_display_names(p_ids uuid[])
+RETURNS TABLE (id uuid, full_name text)
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = public
+AS $$
+  SELECT t.id, t.full_name FROM public.teachers t WHERE t.id = ANY (p_ids);
+$$;
+
+CREATE OR REPLACE FUNCTION public.staff_display_names(p_ids uuid[])
+RETURNS TABLE (id uuid, name text)
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = public
+AS $$
+  SELECT s.id, s.name FROM public.staff_members s WHERE s.id = ANY (p_ids);
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.teacher_display_names(uuid[]) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.staff_display_names(uuid[])   FROM PUBLIC, anon;
+GRANT  EXECUTE ON FUNCTION public.teacher_display_names(uuid[]) TO authenticated;
+GRANT  EXECUTE ON FUNCTION public.staff_display_names(uuid[])   TO authenticated;
+
+-- ── 6. Indexes (Supabase performance advisor) ───────────────────────────────
+CREATE INDEX IF NOT EXISTS idx_ai_conversations_academic_year_id ON public.ai_conversations(academic_year_id);
+CREATE INDEX IF NOT EXISTS idx_ai_conversations_deleted_by       ON public.ai_conversations(deleted_by);
+CREATE INDEX IF NOT EXISTS idx_ai_conversations_teacher_id       ON public.ai_conversations(teacher_id);
+CREATE INDEX IF NOT EXISTS idx_ai_query_runs_academic_year_id    ON public.ai_query_runs(academic_year_id);
+CREATE INDEX IF NOT EXISTS idx_export_events_ai_run_id           ON public.export_events(ai_run_id);
+CREATE INDEX IF NOT EXISTS idx_parent_phone_otps_parent_id       ON public.parent_phone_otps(parent_id);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_conversation_id ON public.whatsapp_messages(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_sessions_parent_id       ON public.whatsapp_sessions(parent_id);
+
+-- ptm_notes editors keep the school-wide (class_id NULL) meeting counts.
+DROP POLICY IF EXISTS "PTM editors manage school_meeting_counts" ON school_meeting_counts;
+CREATE POLICY "PTM editors manage school_meeting_counts"
+  ON school_meeting_counts FOR ALL TO authenticated
+  USING ((SELECT public.has_editor_capability('ptm_notes')))
+  WITH CHECK ((SELECT public.has_editor_capability('ptm_notes')));
+
+-- ============================================================================
+-- MIGRATION 129 — attendance_totals(): counts, not rows
+-- Mirrors scripts/migrations/erp/migration-129-attendance-totals.sql
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public.attendance_totals(
+  p_from date,
+  p_to date,
+  p_group_by text,             -- 'date' | 'class'
+  p_class_ids uuid[] DEFAULT NULL
+)
+RETURNS TABLE (bucket text, status text, n bigint)
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = public
+AS $$
+  SELECT CASE WHEN p_group_by = 'class' THEN a.class_id::text ELSE a.date::text END,
+         a.status,
+         count(*)
+    FROM public.attendance a
+   WHERE a.date BETWEEN p_from AND p_to
+     AND (p_class_ids IS NULL OR a.class_id = ANY (p_class_ids))
+   GROUP BY 1, 2;
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.attendance_totals(date, date, text, uuid[]) FROM PUBLIC, anon;
+GRANT  EXECUTE ON FUNCTION public.attendance_totals(date, date, text, uuid[]) TO authenticated, service_role;
+
+COMMENT ON FUNCTION public.attendance_totals(date, date, text, uuid[]) IS
+  'Attendance counts per (date or class, status) in a date range. SECURITY '
+  'INVOKER: RLS on attendance decides which rows are counted.';
+
+-- ============================================================================
+-- MIGRATION 130 — staff read students only when a granted feature needs them
+-- Mirrors scripts/migrations/erp/migration-130-staff-student-read-scoped.sql
+-- Replaces migration 084's role-wide staff policies.
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public.staff_can_read_students()
+RETURNS boolean
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+      FROM public.profiles p
+      JOIN public.editor_permissions ep ON ep.editor_id = p.id
+     WHERE p.id = auth.uid()
+       AND p.role = 'staff'
+       AND ep.feature_key NOT IN (
+         'gallery', 'articles', 'contact', 'site_media', 'disclosure',
+         'calendar', 'academic_years', 'exam_types', 'staff'
+       )
+  );
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.staff_can_read_students() FROM PUBLIC, anon;
+GRANT  EXECUTE ON FUNCTION public.staff_can_read_students() TO authenticated;
+
+DROP POLICY IF EXISTS "students_select_staff" ON public.students;
+CREATE POLICY "students_select_staff"
+  ON public.students FOR SELECT TO authenticated
+  USING ((SELECT public.staff_can_read_students()));
+
+DROP POLICY IF EXISTS "student_enrollments_select_staff" ON public.student_enrollments;
+CREATE POLICY "student_enrollments_select_staff"
+  ON public.student_enrollments FOR SELECT TO authenticated
+  USING ((SELECT public.staff_can_read_students()));
+
+
+-- ============================================================================
+-- STAFF PROFILE (migration 131)
+-- Full staff record, 1:1 with staff_members, plus trainings and notices.
+-- Admin + `staff`-feature editors read; writes only via /api/staff/[id]/profile.
+-- ============================================================================
+
+-- ─── 2. staff_details (1:1) ─────────────────────────────────────────────────
+
+CREATE TABLE IF NOT EXISTS public.staff_details (
+  staff_member_id uuid PRIMARY KEY
+    REFERENCES public.staff_members(id) ON DELETE CASCADE,
+
+  -- Employee basic details
+  employee_no           text,
+  date_of_joining       date,
+  gender                text CHECK (gender IN ('male', 'female', 'other')),
+  father_name           text,
+  mother_name           text,
+  spouse_name           text,
+  caste_category        text CHECK (caste_category IN
+                          ('general', 'obc', 'sc', 'st', 'mbc', 'sbc', 'ews')),
+  blood_group           text CHECK (blood_group IN
+                          ('A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-')),
+  aadhaar_number        text CHECK (aadhaar_number ~ '^[0-9]{12}$'),
+  name_as_per_aadhaar   text,
+  pan_number            text CHECK (pan_number ~ '^[A-Z]{5}[0-9]{4}[A-Z]$'),
+  marital_status        text CHECK (marital_status IN ('unmarried', 'married', 'divorcee')),
+  marriage_date         date,
+  relieving_date        date,
+  relieving_reason      text,
+
+  -- Official info
+  designation                         text,
+  department                          text,
+  appointed_subject                   text,
+  additional_subject                  text,
+  emp_group                           text,
+  reporting_authority                 text,
+  employee_level                      text,
+  employee_status                     text,
+  probation_date                      date,
+  confirmation_date                   date,
+  notice_period                       text,
+  highest_academic_qualification      text,
+  highest_professional_qualification  text,
+  tenth_board                         text,
+  tenth_roll_no                       text,
+  tenth_passing_year                  smallint CHECK (tenth_passing_year BETWEEN 1940 AND 2100),
+  ctet_qualified                      boolean,
+  ctet_roll_no                        text,
+  ctet_pass_year                      smallint CHECK (ctet_pass_year BETWEEN 1940 AND 2100),
+  rtet_qualified                      boolean,
+  rtet_roll_no                        text,
+  rtet_pass_year                      smallint CHECK (rtet_pass_year BETWEEN 1940 AND 2100),
+  school_location                     text,
+  voter_id                            text,
+  passport_no                         text,
+  passport_expiry                     date,
+  punch_machine_id                    text,
+  cbse_oasis_uid                      text,
+  udise_national_code                 text,
+  nic_id                              text,
+  bus_id                              uuid REFERENCES public.buses(id) ON DELETE SET NULL,
+  remarks                             text,
+
+  -- Contact info (line 1, mobile and email stay on staff_members)
+  alternate_mobile      text CHECK (alternate_mobile ~ '^[6-9][0-9]{9}$'),
+  office_contact        text,
+  address_line2         text,
+  city                  text,
+  state                 text,
+  pincode               text CHECK (pincode ~ '^[0-9]{6}$'),
+  permanent_address     text,
+  permanent_pincode     text CHECK (permanent_pincode ~ '^[0-9]{6}$'),
+
+  -- Bank, statutory & experience
+  bank_account_no       text,
+  ifsc_code             text CHECK (ifsc_code ~ '^[A-Z]{4}0[A-Z0-9]{6}$'),
+  bank_name             text,
+  bank_branch_address   text,
+  name_as_per_bank      text,
+  payment_mode          text CHECK (payment_mode IN ('bank_transfer', 'cheque', 'cash')),
+  experience            text,
+  experience_detail     text,
+  uan_no                text,
+  pf_no                 text,
+  esi_no                text,
+  apply_max_pf_limit    boolean NOT NULL DEFAULT false,
+
+  -- Driving licence (the number itself stays on staff_members.license_number)
+  license_issue_date    date,
+  license_expiry_date   date,
+  license_issue_place   text,
+
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+COMMENT ON TABLE public.staff_details IS
+  'Full staff profile, 1:1 with staff_members. Holds PAN/bank/Aadhaar, so it is '
+  'readable by admins and staff-feature editors only; writes go through '
+  '/api/staff/[id]/profile. Field list: packages/shared/src/lib/staff-profile-fields.ts.';
+
+-- Emp No. is the school's own number: unique when present.
+CREATE UNIQUE INDEX IF NOT EXISTS staff_details_employee_no_key
+  ON public.staff_details (lower(btrim(employee_no)))
+  WHERE employee_no IS NOT NULL AND btrim(employee_no) <> '';
+
+CREATE INDEX IF NOT EXISTS staff_details_bus_id_idx
+  ON public.staff_details (bus_id) WHERE bus_id IS NOT NULL;
+
+-- ─── 3. Capacity-building programmes / trainings / workshops ───────────────
+
+CREATE TABLE IF NOT EXISTS public.staff_trainings (
+  id                    uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  staff_member_id       uuid NOT NULL REFERENCES public.staff_members(id) ON DELETE CASCADE,
+  program_name          text NOT NULL,
+  from_date             date,
+  to_date               date,
+  duration              text,
+  organizing_institute  text,
+  created_at            timestamptz NOT NULL DEFAULT now(),
+  updated_at            timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT staff_trainings_dates_ordered
+    CHECK (from_date IS NULL OR to_date IS NULL OR to_date >= from_date)
+);
+
+CREATE INDEX IF NOT EXISTS staff_trainings_staff_member_idx
+  ON public.staff_trainings (staff_member_id, from_date);
+
+-- ─── 4. Notices issued to a staff member, with their clarification ─────────
+
+CREATE TABLE IF NOT EXISTS public.staff_notices (
+  id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  staff_member_id  uuid NOT NULL REFERENCES public.staff_members(id) ON DELETE CASCADE,
+  issued_by        text NOT NULL CHECK (issued_by IN ('management', 'principal', 'vice_principal')),
+  issue_date       date NOT NULL,
+  reason           text NOT NULL,
+  clarification    text,
+  recorded_by      uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+  created_at       timestamptz NOT NULL DEFAULT now(),
+  updated_at       timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS staff_notices_staff_member_idx
+  ON public.staff_notices (staff_member_id, issue_date DESC);
+
+-- ─── 5. updated_at triggers ─────────────────────────────────────────────────
+
+DROP TRIGGER IF EXISTS trg_staff_details_updated_at ON public.staff_details;
+CREATE TRIGGER trg_staff_details_updated_at
+  BEFORE UPDATE ON public.staff_details
+  FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_staff_trainings_updated_at ON public.staff_trainings;
+CREATE TRIGGER trg_staff_trainings_updated_at
+  BEFORE UPDATE ON public.staff_trainings
+  FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_staff_notices_updated_at ON public.staff_notices;
+CREATE TRIGGER trg_staff_notices_updated_at
+  BEFORE UPDATE ON public.staff_notices
+  FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+-- ─── 6. RLS: read for admins + staff-feature editors, no client writes ─────
+
+ALTER TABLE public.staff_details   ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.staff_trainings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.staff_notices   ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "staff_details_select_staff_feature" ON public.staff_details;
+CREATE POLICY "staff_details_select_staff_feature"
+  ON public.staff_details FOR SELECT TO authenticated
+  USING (
+    (SELECT public.get_user_role()) = 'admin'
+    OR (SELECT public.has_editor_feature('staff'))
+  );
+
+DROP POLICY IF EXISTS "staff_trainings_select_staff_feature" ON public.staff_trainings;
+CREATE POLICY "staff_trainings_select_staff_feature"
+  ON public.staff_trainings FOR SELECT TO authenticated
+  USING (
+    (SELECT public.get_user_role()) = 'admin'
+    OR (SELECT public.has_editor_feature('staff'))
+  );
+
+DROP POLICY IF EXISTS "staff_notices_select_staff_feature" ON public.staff_notices;
+CREATE POLICY "staff_notices_select_staff_feature"
+  ON public.staff_notices FOR SELECT TO authenticated
+  USING (
+    (SELECT public.get_user_role()) = 'admin'
+    OR (SELECT public.has_editor_feature('staff'))
+  );
+
+REVOKE ALL ON public.staff_details, public.staff_trainings, public.staff_notices FROM anon;
+
+
+-- ============================================================================
+-- MIGRATION 132 — durable rate limiting (rate_limits + rate_limit_hit())
+-- Mirrors scripts/migrations/cross/migration-132-durable-rate-limit.sql
+-- ============================================================================
+-- The shared rateLimit() helper calls rate_limit_hit() on the service-role
+-- client so every serverless instance shares one counter; it falls back to its
+-- in-memory Map if the RPC errors. Own table (not ai_rate_limits) so each row
+-- carries expires_at and the opportunistic sweep is exact for any window.
+
+CREATE TABLE IF NOT EXISTS public.rate_limits (
+  bucket       text        NOT NULL,
+  window_start timestamptz NOT NULL,
+  expires_at   timestamptz NOT NULL,
+  count        integer     NOT NULL DEFAULT 0,
+  PRIMARY KEY (bucket, window_start)
+);
+
+CREATE INDEX IF NOT EXISTS rate_limits_expires_at_idx
+  ON public.rate_limits (expires_at);
+
+ALTER TABLE public.rate_limits ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.rate_limits FROM anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.rate_limits TO service_role;
+
+COMMENT ON TABLE public.rate_limits IS
+  'RLS enabled with NO policies, intentionally: service-role only. Written by '
+  'rate_limit_hit() from the shared rateLimit() helper (migration 132).';
+
+CREATE OR REPLACE FUNCTION public.rate_limit_hit(
+  p_bucket text,
+  p_window_seconds integer,
+  p_max integer
+) RETURNS TABLE (allowed boolean, hits integer, reset_seconds integer)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
+AS $$
+DECLARE
+  v_window  timestamptz;
+  v_expires timestamptz;
+  v_count   integer;
+BEGIN
+  IF p_bucket IS NULL OR length(p_bucket) = 0 OR length(p_bucket) > 512 THEN
+    RAISE EXCEPTION 'rate_limit_hit: bucket must be 1..512 chars';
+  END IF;
+  IF p_window_seconds IS NULL OR p_window_seconds <= 0 OR p_max IS NULL OR p_max < 0 THEN
+    RAISE EXCEPTION 'rate_limit_hit: window must be > 0 and max >= 0';
+  END IF;
+
+  v_window  := to_timestamp(floor(extract(epoch FROM now()) / p_window_seconds) * p_window_seconds);
+  v_expires := v_window + make_interval(secs => p_window_seconds);
+
+  INSERT INTO public.rate_limits AS r (bucket, window_start, expires_at, count)
+  VALUES (p_bucket, v_window, v_expires, 1)
+  ON CONFLICT (bucket, window_start)
+  DO UPDATE SET count = r.count + 1
+  RETURNING r.count INTO v_count;
+
+  IF random() < 0.01 THEN
+    DELETE FROM public.rate_limits WHERE expires_at < now() - interval '1 hour';
+  END IF;
+
+  allowed       := v_count <= p_max;
+  hits          := v_count;
+  reset_seconds := GREATEST(0, ceil(extract(epoch FROM v_expires - now())))::integer;
+  RETURN NEXT;
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.rate_limit_hit(text, integer, integer)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.rate_limit_hit(text, integer, integer)
+  TO service_role;
+
+-- Supabase lint 0011: pin the search_path of the older SECURITY DEFINER limiter.
+ALTER FUNCTION public.bump_rate_limit(text, integer, integer)
+  SET search_path = public;
+
+-- ============================================================================
+-- MIGRATION 133 — Supabase advisor: pinned search_path, RLS helper grants,
+-- diagnostic timetable views
+-- Mirrors scripts/migrations/cross/migration-133-db-lint.sql
+-- Pins search_path = public on 25 functions; revokes has_editor_feature from
+-- anon (the other RLS helpers stay anon-executable because anon-applicable
+-- policies call them — see the migration header); makes
+-- timetable_teacher_clashes / timetable_assignment_drift service-role only
+-- (read via GET /api/timetable/clashes).
+-- ============================================================================
+-- ── 1. Pin search_path ──────────────────────────────────────────────────────
+DO $$
+DECLARE
+  fn text;
+BEGIN
+  FOREACH fn IN ARRAY ARRAY[
+    'public.get_user_role()',
+    'public.get_my_student_id()',
+    'public.get_my_teacher_id()',
+    'public.get_my_parent_id()',
+    'public.get_my_children_ids()',
+    'public.get_my_class_ids()',
+    'public.has_editor_feature(text)',
+    'public.handle_new_user()',
+    'public.guard_profile_privileged_cols()',
+    'public.enforce_profile_role_link()',
+    'public.set_updated_at()',
+    'public.finalize_marksheet_one(uuid, uuid, uuid, jsonb, text, uuid, text)',
+    'public.finalize_year_final_one(uuid, uuid, uuid, jsonb, text, uuid, text)',
+    'public.recompute_roll_numbers(uuid, text)',
+    'public.apply_roll_numbers(uuid, uuid[])',
+    'public.trg_enrollment_insert_recompute()',
+    'public.trg_enrollment_delete_recompute()',
+    'public.trg_enrollment_update_recompute()',
+    'public.trg_student_name_recompute()',
+    'public.ptm_notes_touch_updated_at()',
+    'public.ptm_formats_touch_updated_at()',
+    'public.supplementary_attempts_touch_updated_at()',
+    'public.teacher_absences_touch_updated_at()',
+    'public.substitutions_touch_updated_at()',
+    'public.trg_learn_teacher_subject()'
+  ] LOOP
+    IF to_regprocedure(fn) IS NOT NULL THEN
+      EXECUTE format('ALTER FUNCTION %s SET search_path = public', fn);
+    ELSE
+      RAISE NOTICE 'migration 133: % not found, search_path left alone', fn;
+    END IF;
+  END LOOP;
+END $$;
+
+-- ── 2. has_editor_feature: authenticated only ───────────────────────────────
+DO $$
+DECLARE
+  callers text;
+BEGIN
+  IF to_regprocedure('public.has_editor_feature(text)') IS NULL THEN
+    RAISE NOTICE 'migration 133: has_editor_feature(text) not found, skipped';
+    RETURN;
+  END IF;
+
+  SELECT string_agg(format('%I.%I "%s"', schemaname, tablename, policyname), ', ')
+    INTO callers
+    FROM pg_policies
+   WHERE roles && ARRAY['public', 'anon']::name[]
+     AND (coalesce(qual, '') ~ '\mhas_editor_feature\s*\('
+          OR coalesce(with_check, '') ~ '\mhas_editor_feature\s*\(');
+
+  IF callers IS NOT NULL THEN
+    RAISE NOTICE 'migration 133: has_editor_feature left executable by anon; anon-applicable policies call it: %', callers;
+    RETURN;
+  END IF;
+
+  REVOKE EXECUTE ON FUNCTION public.has_editor_feature(text) FROM PUBLIC, anon;
+  GRANT  EXECUTE ON FUNCTION public.has_editor_feature(text) TO authenticated, service_role;
+END $$;
+
+-- ── 3. Diagnostic timetable views: service role only ────────────────────────
+DO $$
+DECLARE
+  v text;
+BEGIN
+  FOREACH v IN ARRAY ARRAY['public.timetable_teacher_clashes', 'public.timetable_assignment_drift'] LOOP
+    IF to_regclass(v) IS NOT NULL THEN
+      EXECUTE format('REVOKE ALL ON %s FROM PUBLIC, anon, authenticated', v);
+      EXECUTE format('GRANT SELECT ON %s TO service_role', v);
+    ELSE
+      RAISE NOTICE 'migration 133: view % not found, skipped', v;
+    END IF;
+  END LOOP;
+END $$;
+
+-- ── 4. Not RPC endpoints ────────────────────────────────────────────────────
+DO $$
+DECLARE
+  fn text;
+BEGIN
+  FOREACH fn IN ARRAY ARRAY[
+    'public.drop_temp_credential_on_password_set()',
+    'public.rls_auto_enable()'
+  ] LOOP
+    IF to_regprocedure(fn) IS NOT NULL THEN
+      EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC, anon, authenticated', fn);
+    END IF;
+  END LOOP;
+END $$;
+
+-- ============================================================================
+-- AUDIT LOG (migration 134)
+-- Mirrors scripts/migrations/base/migration-134-audit-log.sql
+-- Append-only record of privileged actions. Service role writes via
+-- writeAuditLog(); a trigger refuses UPDATE/DELETE/TRUNCATE (service_role
+-- bypasses RLS but not triggers) except the FK's actor_id → NULL. Admins read.
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.audit_log (
+  id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  at            timestamptz NOT NULL DEFAULT now(),
+  actor_id      uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+  actor_role    text,
+  action        text NOT NULL CHECK (action ~ '^[a-z_]+(\.[a-z_]+)+$'),
+  target_table  text,
+  target_id     text,
+  details       jsonb,
+  ip            text
+);
+
+COMMENT ON TABLE public.audit_log IS
+  'Append-only record of privileged actions (migration 134). Written by the '
+  'service role via writeAuditLog(); read by admins. Never holds passwords, '
+  'tokens or field values.';
+
+CREATE INDEX IF NOT EXISTS idx_audit_log_at
+  ON public.audit_log (at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_log_actor_at
+  ON public.audit_log (actor_id, at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_log_target
+  ON public.audit_log (target_table, target_id);
+
+-- ─── Append-only trigger ────────────────────────────────────────────────────
+
+CREATE OR REPLACE FUNCTION public.audit_log_append_only()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+BEGIN
+  -- The FK's ON DELETE SET NULL, when a login is removed. Nothing else about
+  -- the row may change.
+  IF TG_OP = 'UPDATE'
+     AND OLD.actor_id IS NOT NULL
+     AND NEW.actor_id IS NULL
+     AND (NEW.id, NEW.at, NEW.actor_role, NEW.action, NEW.target_table,
+          NEW.target_id, NEW.details, NEW.ip)
+         IS NOT DISTINCT FROM
+         (OLD.id, OLD.at, OLD.actor_role, OLD.action, OLD.target_table,
+          OLD.target_id, OLD.details, OLD.ip)
+  THEN
+    RETURN NEW;
+  END IF;
+
+  RAISE EXCEPTION 'audit_log is append-only (% refused)', TG_OP
+    USING ERRCODE = 'insufficient_privilege';
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.audit_log_append_only() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_audit_log_append_only ON public.audit_log;
+CREATE TRIGGER trg_audit_log_append_only
+  BEFORE UPDATE OR DELETE ON public.audit_log
+  FOR EACH ROW EXECUTE FUNCTION public.audit_log_append_only();
+
+DROP TRIGGER IF EXISTS trg_audit_log_no_truncate ON public.audit_log;
+CREATE TRIGGER trg_audit_log_no_truncate
+  BEFORE TRUNCATE ON public.audit_log
+  FOR EACH STATEMENT EXECUTE FUNCTION public.audit_log_append_only();
+
+-- ─── RLS: admins read, nobody writes from a client ──────────────────────────
+
+ALTER TABLE public.audit_log ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "audit_log_select_admin" ON public.audit_log;
+CREATE POLICY "audit_log_select_admin"
+  ON public.audit_log FOR SELECT TO authenticated
+  USING ((SELECT public.get_user_role()) = 'admin');
+
+REVOKE ALL ON public.audit_log FROM anon;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.audit_log FROM authenticated;
+REVOKE ALL ON SEQUENCE public.audit_log_id_seq FROM anon, authenticated;
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- Migration 137 — a student who left can come back (stale roll number released)
+-- (mirrored from scripts/migrations/erp/migration-137-reactivation-roll-number.sql)
+-- ═══════════════════════════════════════════════════════════════════════════
+CREATE OR REPLACE FUNCTION public.trg_enrollment_release_roll_on_activate()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+BEGIN
+  IF NEW.status = 'active'
+     AND NEW.roll_number IS NOT NULL
+     AND (OLD.status IS DISTINCT FROM 'active'
+          OR OLD.class_id IS DISTINCT FROM NEW.class_id) THEN
+    IF NOT NEW.roll_number_manual
+       OR EXISTS (
+         SELECT 1
+           FROM student_enrollments se
+          WHERE se.class_id = NEW.class_id
+            AND se.roll_number = NEW.roll_number
+            AND se.status = 'active'
+            AND se.id <> NEW.id
+       ) THEN
+      NEW.roll_number := NULL;
+      NEW.roll_number_manual := false;
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.trg_enrollment_release_roll_on_activate()
+  FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS enrollment_before_update_release_roll ON public.student_enrollments;
+CREATE TRIGGER enrollment_before_update_release_roll
+  BEFORE UPDATE OF status, class_id ON public.student_enrollments
+  FOR EACH ROW
+  WHEN (OLD.status IS DISTINCT FROM NEW.status
+        OR OLD.class_id IS DISTINCT FROM NEW.class_id)
+  EXECUTE FUNCTION public.trg_enrollment_release_roll_on_activate();
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- Migration 138 — outbound WhatsApp from the office (bus notices, fee reminders)
+-- (mirrored from scripts/migrations/erp/migration-138-whatsapp-outbound.sql)
+-- ═══════════════════════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS whatsapp_broadcasts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+
+  kind text NOT NULL CHECK (kind IN ('bus_notice', 'fee_reminder')),
+
+  -- Who pressed Send. SET NULL rather than RESTRICT: a staff member leaving
+  -- must not make the history undeletable, and the audit_log row keeps the
+  -- actor independently.
+  actor_id uuid REFERENCES profiles(id) ON DELETE SET NULL,
+  actor_role text,
+
+  -- Exactly one of these is set, by kind. Not enforced with a CHECK so a
+  -- future kind (a class notice, say) does not need a schema change.
+  bus_id uuid REFERENCES buses(id) ON DELETE SET NULL,
+  student_id uuid REFERENCES students(id) ON DELETE SET NULL,
+  academic_year_id uuid REFERENCES academic_years(id) ON DELETE SET NULL,
+
+  template_name text NOT NULL,
+  body_text text,
+
+  -- Families the action tried to reach, and how it went. skipped_count is
+  -- students with no usable number — the figure the office should act on.
+  recipient_count integer NOT NULL DEFAULT 0,
+  sent_count integer NOT NULL DEFAULT 0,
+  failed_count integer NOT NULL DEFAULT 0,
+  skipped_count integer NOT NULL DEFAULT 0,
+
+  status text NOT NULL DEFAULT 'sending'
+    CHECK (status IN ('sending', 'completed', 'failed')),
+
+  created_at timestamptz NOT NULL DEFAULT now(),
+  completed_at timestamptz
+);
+
+CREATE INDEX IF NOT EXISTS idx_whatsapp_broadcasts_bus
+  ON whatsapp_broadcasts (bus_id, created_at DESC) WHERE bus_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_whatsapp_broadcasts_student
+  ON whatsapp_broadcasts (student_id, created_at DESC) WHERE student_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_whatsapp_broadcasts_actor
+  ON whatsapp_broadcasts (actor_id, created_at DESC);
+
+-- ── Tie each message to its action, its student and its sender ──────────────
+ALTER TABLE whatsapp_messages
+  ADD COLUMN IF NOT EXISTS broadcast_id uuid REFERENCES whatsapp_broadcasts(id) ON DELETE SET NULL;
+ALTER TABLE whatsapp_messages
+  ADD COLUMN IF NOT EXISTS student_id uuid REFERENCES students(id) ON DELETE SET NULL;
+ALTER TABLE whatsapp_messages
+  ADD COLUMN IF NOT EXISTS actor_id uuid REFERENCES profiles(id) ON DELETE SET NULL;
+
+CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_broadcast
+  ON whatsapp_messages (broadcast_id) WHERE broadcast_id IS NOT NULL;
+-- Per-student history, and the "one fee reminder per family per day" rule
+-- reads this index.
+CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_student
+  ON whatsapp_messages (student_id, created_at DESC) WHERE student_id IS NOT NULL;
+
+-- ── RLS ─────────────────────────────────────────────────────────────────────
+-- Enabled with NO policies, intentionally: service-role only, like every
+-- table migration 113 created. The office reads this through the API routes,
+-- which gate on the transport / fees feature keys.
+ALTER TABLE whatsapp_broadcasts ENABLE ROW LEVEL SECURITY;
+
+COMMENT ON TABLE whatsapp_broadcasts IS
+  'RLS enabled with NO policies, intentionally: service-role only. One row per '
+  'office-initiated WhatsApp action (bus notice, fee reminder); the messages '
+  'it produced are whatsapp_messages rows with this broadcast_id.';
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- Migration 139 — several bus months in one collection; one pending request
+-- per discount (scripts/migrations/erp/migration-139-payment-groups.sql)
+-- ═══════════════════════════════════════════════════════════════════════════
+-- One fee_payments row per month, tied together so they print as one
+-- receipt. On a fresh install there are no requests yet, so the discount
+-- index is created unconditionally here.
+ALTER TABLE fee_payments
+  ADD COLUMN IF NOT EXISTS payment_group_id uuid;
+
+COMMENT ON COLUMN fee_payments.payment_group_id IS
+  'Rows recorded together as one collection (several bus months in one '
+  'payment, migration 139). NULL for a payment recorded on its own.';
+
+CREATE INDEX IF NOT EXISTS idx_fee_payments_payment_group
+  ON fee_payments (payment_group_id) WHERE payment_group_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_fee_change_requests_one_pending_discount
+  ON fee_change_requests (
+    (proposed_changes->>'student_id'),
+    (proposed_changes->>'fee_structure_id'),
+    (coalesce(proposed_changes->>'month', ''))
+  )
+  WHERE status = 'pending'
+    AND action = 'insert'
+    AND proposed_changes->>'payment_method' = 'waiver';
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- Migration 140 — a student's bus arrangement over time, priced month by month
+-- (mirrored from scripts/migrations/erp/migration-140-transport-periods.sql)
+-- ═══════════════════════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS student_transport_periods (
+  id uuid DEFAULT gen_random_uuid() PRIMARY KEY,
+  enrollment_id uuid NOT NULL REFERENCES student_enrollments(id) ON DELETE CASCADE,
+  academic_year_id uuid REFERENCES academic_years(id) ON DELETE CASCADE,
+  effective_from date NOT NULL,
+  has_transport boolean NOT NULL,
+  bus_stop_id uuid REFERENCES bus_stops(id) ON DELETE SET NULL,
+  transport_direction text NOT NULL DEFAULT 'both'
+    CHECK (transport_direction IN ('both', 'pickup_only', 'drop_only')),
+  transport_fee_override numeric(10,2),
+  source text NOT NULL
+    CHECK (source IN ('baseline', 'assignment', 'change_request', 'correction', 'unrecorded')),
+  change_request_id uuid REFERENCES transport_change_requests(id) ON DELETE SET NULL,
+  note text,
+  recorded_by uuid REFERENCES profiles(id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT student_transport_periods_one_per_day UNIQUE (enrollment_id, effective_from),
+  CONSTRAINT student_transport_periods_stop_required
+    CHECK (has_transport = false OR bus_stop_id IS NOT NULL),
+  CONSTRAINT student_transport_periods_one_side_fee
+    CHECK (has_transport = false OR transport_direction = 'both' OR transport_fee_override IS NOT NULL)
+);
+
+CREATE INDEX IF NOT EXISTS idx_student_transport_periods_year
+  ON student_transport_periods (academic_year_id);
+
+COMMENT ON TABLE student_transport_periods IS
+  'A student''s bus arrangement from a date (migration 140). The bus fee for a '
+  'month is the arrangement in force that month. Written by '
+  'record_transport_period() and, as a safety net, by the enrollment trigger.';
+
+-- ── RLS ─────────────────────────────────────────────────────────────────────
+-- Read: whoever can see the enrollment can see its history — the subquery runs
+-- under the reader's own student_enrollments policies, so the office, the
+-- student and their parents see exactly the enrollments they already can.
+-- Write: nobody through the API; only the functions below (service role).
+ALTER TABLE student_transport_periods ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON student_transport_periods FROM anon, authenticated;
+GRANT SELECT ON student_transport_periods TO authenticated;
+DROP POLICY IF EXISTS "Read the transport history of an enrollment you can see"
+  ON student_transport_periods;
+CREATE POLICY "Read the transport history of an enrollment you can see"
+  ON student_transport_periods FOR SELECT TO authenticated
+  USING (EXISTS (SELECT 1 FROM student_enrollments e WHERE e.id = enrollment_id));
+
+-- ── Bring the enrollment in line with its latest arrangement ────────────────
+CREATE OR REPLACE FUNCTION public.sync_enrollment_transport(p_enrollment_id uuid)
+RETURNS void
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+  v_latest student_transport_periods%ROWTYPE;
+BEGIN
+  SELECT * INTO v_latest
+  FROM student_transport_periods
+  WHERE enrollment_id = p_enrollment_id
+  ORDER BY effective_from DESC
+  LIMIT 1;
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+  -- Tell the safety-net trigger this change is already on record.
+  PERFORM set_config('app.transport_period_recorded', 'on', true);
+  UPDATE student_enrollments
+  SET has_transport = v_latest.has_transport,
+      bus_stop_id = CASE WHEN v_latest.has_transport THEN v_latest.bus_stop_id END,
+      bus_id = CASE WHEN v_latest.has_transport THEN bus_id END,
+      transport_direction = CASE WHEN v_latest.has_transport THEN v_latest.transport_direction ELSE 'both' END,
+      transport_fee_override = CASE
+        WHEN v_latest.has_transport AND v_latest.transport_direction <> 'both'
+          THEN v_latest.transport_fee_override
+      END
+  WHERE id = p_enrollment_id
+    AND (
+      has_transport IS DISTINCT FROM v_latest.has_transport
+      OR bus_stop_id IS DISTINCT FROM CASE WHEN v_latest.has_transport THEN v_latest.bus_stop_id END
+      OR transport_direction IS DISTINCT FROM CASE WHEN v_latest.has_transport THEN v_latest.transport_direction ELSE 'both' END
+      OR transport_fee_override IS DISTINCT FROM CASE
+        WHEN v_latest.has_transport AND v_latest.transport_direction <> 'both'
+          THEN v_latest.transport_fee_override
+      END
+    );
+  PERFORM set_config('app.transport_period_recorded', 'off', true);
+END;
+$$;
+
+-- ── Record an arrangement from a date ───────────────────────────────────────
+CREATE OR REPLACE FUNCTION public.record_transport_period(
+  p_enrollment_id uuid,
+  p_effective_from date,
+  p_has_transport boolean,
+  p_bus_stop_id uuid,
+  p_direction text,
+  p_fee_override numeric,
+  p_source text,
+  p_note text DEFAULT NULL,
+  p_actor uuid DEFAULT NULL,
+  p_change_request_id uuid DEFAULT NULL
+)
+RETURNS void
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+  v_enr student_enrollments%ROWTYPE;
+  v_start date;
+BEGIN
+  SELECT * INTO v_enr FROM student_enrollments WHERE id = p_enrollment_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'enrollment % not found', p_enrollment_id;
+  END IF;
+  SELECT start_date INTO v_start FROM academic_years WHERE id = v_enr.academic_year_id;
+
+  -- The first change on record keeps what the enrollment said until now as
+  -- the arrangement from the start of the session.
+  IF v_start IS NOT NULL
+     AND p_effective_from > v_start
+     AND NOT EXISTS (SELECT 1 FROM student_transport_periods WHERE enrollment_id = p_enrollment_id)
+  THEN
+    INSERT INTO student_transport_periods (
+      enrollment_id, academic_year_id, effective_from, has_transport, bus_stop_id,
+      transport_direction, transport_fee_override, source, recorded_by
+    ) VALUES (
+      p_enrollment_id, v_enr.academic_year_id, v_start,
+      coalesce(v_enr.has_transport, false) AND v_enr.bus_stop_id IS NOT NULL,
+      CASE WHEN coalesce(v_enr.has_transport, false) THEN v_enr.bus_stop_id END,
+      coalesce(v_enr.transport_direction, 'both'),
+      v_enr.transport_fee_override,
+      'baseline', p_actor
+    );
+  END IF;
+
+  INSERT INTO student_transport_periods (
+    enrollment_id, academic_year_id, effective_from, has_transport, bus_stop_id,
+    transport_direction, transport_fee_override, source, note, recorded_by, change_request_id
+  ) VALUES (
+    p_enrollment_id, v_enr.academic_year_id, p_effective_from, p_has_transport,
+    CASE WHEN p_has_transport THEN p_bus_stop_id END,
+    CASE WHEN p_has_transport THEN coalesce(p_direction, 'both') ELSE 'both' END,
+    CASE WHEN p_has_transport AND coalesce(p_direction, 'both') <> 'both' THEN p_fee_override END,
+    p_source, p_note, p_actor, p_change_request_id
+  )
+  ON CONFLICT (enrollment_id, effective_from) DO UPDATE
+  SET has_transport = excluded.has_transport,
+      bus_stop_id = excluded.bus_stop_id,
+      transport_direction = excluded.transport_direction,
+      transport_fee_override = excluded.transport_fee_override,
+      source = excluded.source,
+      note = excluded.note,
+      recorded_by = excluded.recorded_by,
+      change_request_id = excluded.change_request_id,
+      created_at = now();
+
+  PERFORM public.sync_enrollment_transport(p_enrollment_id);
+END;
+$$;
+
+-- ── Remove a recorded change (a correction entered by mistake) ──────────────
+CREATE OR REPLACE FUNCTION public.delete_transport_period(p_period_id uuid)
+RETURNS void
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+  v_enrollment uuid;
+BEGIN
+  DELETE FROM student_transport_periods WHERE id = p_period_id
+  RETURNING enrollment_id INTO v_enrollment;
+  IF v_enrollment IS NOT NULL THEN
+    PERFORM public.sync_enrollment_transport(v_enrollment);
+  END IF;
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.sync_enrollment_transport(uuid) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.record_transport_period(uuid, date, boolean, uuid, text, numeric, text, text, uuid, uuid)
+  FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.delete_transport_period(uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.record_transport_period(uuid, date, boolean, uuid, text, numeric, text, text, uuid, uuid)
+  TO service_role;
+GRANT EXECUTE ON FUNCTION public.delete_transport_period(uuid) TO service_role;
+
+-- ── Safety net: an arrangement changed any other way is still dated ─────────
+CREATE OR REPLACE FUNCTION public.record_unrecorded_transport_change()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_start date;
+BEGIN
+  IF coalesce(current_setting('app.transport_period_recorded', true), '') = 'on' THEN
+    RETURN NEW;
+  END IF;
+  IF NEW.has_transport IS NOT DISTINCT FROM OLD.has_transport
+     AND NEW.bus_stop_id IS NOT DISTINCT FROM OLD.bus_stop_id
+     AND NEW.transport_direction IS NOT DISTINCT FROM OLD.transport_direction
+     AND NEW.transport_fee_override IS NOT DISTINCT FROM OLD.transport_fee_override
+  THEN
+    RETURN NEW;
+  END IF;
+  SELECT start_date INTO v_start FROM academic_years WHERE id = NEW.academic_year_id;
+  IF v_start IS NOT NULL
+     AND v_start < current_date
+     AND NOT EXISTS (SELECT 1 FROM student_transport_periods WHERE enrollment_id = NEW.id)
+  THEN
+    INSERT INTO student_transport_periods (
+      enrollment_id, academic_year_id, effective_from, has_transport, bus_stop_id,
+      transport_direction, transport_fee_override, source
+    ) VALUES (
+      NEW.id, NEW.academic_year_id, v_start,
+      coalesce(OLD.has_transport, false) AND OLD.bus_stop_id IS NOT NULL,
+      CASE WHEN coalesce(OLD.has_transport, false) THEN OLD.bus_stop_id END,
+      CASE WHEN coalesce(OLD.has_transport, false) THEN coalesce(OLD.transport_direction, 'both') ELSE 'both' END,
+      CASE WHEN coalesce(OLD.has_transport, false) AND coalesce(OLD.transport_direction, 'both') <> 'both'
+        THEN OLD.transport_fee_override END,
+      'baseline'
+    );
+  END IF;
+  INSERT INTO student_transport_periods (
+    enrollment_id, academic_year_id, effective_from, has_transport, bus_stop_id,
+    transport_direction, transport_fee_override, source
+  ) VALUES (
+    NEW.id, NEW.academic_year_id, current_date,
+    coalesce(NEW.has_transport, false) AND NEW.bus_stop_id IS NOT NULL,
+    CASE WHEN coalesce(NEW.has_transport, false) THEN NEW.bus_stop_id END,
+    CASE WHEN coalesce(NEW.has_transport, false) THEN coalesce(NEW.transport_direction, 'both') ELSE 'both' END,
+    CASE WHEN coalesce(NEW.has_transport, false) AND coalesce(NEW.transport_direction, 'both') <> 'both'
+      THEN NEW.transport_fee_override END,
+    'unrecorded'
+  )
+  ON CONFLICT (enrollment_id, effective_from) DO UPDATE
+  SET has_transport = excluded.has_transport,
+      bus_stop_id = excluded.bus_stop_id,
+      transport_direction = excluded.transport_direction,
+      transport_fee_override = excluded.transport_fee_override,
+      source = excluded.source,
+      created_at = now();
+  RETURN NEW;
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.record_unrecorded_transport_change() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_enrollment_transport_history ON student_enrollments;
+CREATE TRIGGER trg_enrollment_transport_history
+  AFTER UPDATE OF has_transport, bus_stop_id, transport_direction, transport_fee_override
+  ON student_enrollments
+  FOR EACH ROW
+  EXECUTE FUNCTION public.record_unrecorded_transport_change();
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- Migration 141 — one old-software receipt may settle several bus months
+-- (mirrored from scripts/migrations/erp/migration-141-source-receipt-bus-months.sql)
+--
+-- The day-book importer places a Transport head on the student's bus months,
+-- one fee_payments row per month (bus_stop_id + month), so the idempotency
+-- index from migration 115 — keyed on COALESCE(fee_structure_id, bus_stop_id)
+-- — gains the month. An instalment slice's month is the schedule's label, one
+-- per instalment, so nothing is loosened there.
+-- ═══════════════════════════════════════════════════════════════════════════
+DROP INDEX IF EXISTS fee_payments_source_receipt_unique;
+
+CREATE UNIQUE INDEX IF NOT EXISTS fee_payments_source_receipt_unique
+  ON fee_payments (
+    academic_year_id,
+    source_receipt_no,
+    COALESCE(fee_structure_id, bus_stop_id),
+    COALESCE(month, '')
+  )
+  WHERE source_receipt_no IS NOT NULL;
+
+COMMENT ON INDEX fee_payments_source_receipt_unique IS
+  'Idempotency key for the day-book importer: one row per (year, old receipt '
+  'number, instalment or bus stop, month). The month is what lets one old '
+  'receipt settle several bus months (migration 141).';
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- Migration 142 — exam tables: the two databases agree on who may do what
+-- (mirrored from scripts/migrations/erp/migration-142-exam-access-and-indexes.sql)
+--
+-- Editors read what they were granted; a teacher's direct writes are limited
+-- to their own class-subject and to unpublished rows; remarks are written only
+-- by the server; families see a retest once its exam is published, and keep
+-- class tests after promotion. Also drops duplicate indexes.
+-- ═══════════════════════════════════════════════════════════════════════════
+DO $mig$
+BEGIN
+  IF to_regprocedure('public.has_editor_capability(text)') IS NULL THEN
+    RAISE EXCEPTION
+      'has_editor_capability(text) is missing — apply migration 124 first.';
+  END IF;
+END
+$mig$;
+
+-- ─── 1. Editors can read what they were granted (migration 125 again) ───────
+DROP POLICY IF EXISTS "attendance_select_editor" ON public.attendance;
+CREATE POLICY "attendance_select_editor"
+  ON public.attendance FOR SELECT
+  USING ((SELECT public.has_editor_capability('attendance')));
+
+DROP POLICY IF EXISTS "results_select_editor" ON public.results;
+CREATE POLICY "results_select_editor"
+  ON public.results FOR SELECT
+  USING ((SELECT public.has_editor_capability('results')));
+
+DROP POLICY IF EXISTS "non_scholastic_assessments_select_editor"
+  ON public.non_scholastic_assessments;
+CREATE POLICY "non_scholastic_assessments_select_editor"
+  ON public.non_scholastic_assessments FOR SELECT
+  USING ((SELECT public.has_editor_capability('non_scholastic_entry')));
+
+DROP POLICY IF EXISTS "marksheet_publications_select_editor"
+  ON public.marksheet_publications;
+CREATE POLICY "marksheet_publications_select_editor"
+  ON public.marksheet_publications FOR SELECT
+  USING ((SELECT public.has_editor_capability('publish_results')));
+
+DROP POLICY IF EXISTS "ptm_notes_select_editor" ON public.ptm_notes;
+CREATE POLICY "ptm_notes_select_editor"
+  ON public.ptm_notes FOR SELECT
+  USING ((SELECT public.has_editor_capability('ptm_notes')));
+
+-- ─── 2. A teacher's direct writes: own class-subject, never published ───────
+-- The two *_teacher policies are older names for the pair migration 121
+-- replaced. Dropped by name so that only the current pair exists.
+DROP POLICY IF EXISTS "results_insert_teacher" ON public.results;
+DROP POLICY IF EXISTS "results_update_teacher" ON public.results;
+
+DROP POLICY IF EXISTS "Teachers can insert results for their class-subject combos" ON public.results;
+CREATE POLICY "Teachers can insert results for their class-subject combos"
+  ON public.results FOR INSERT
+  WITH CHECK (
+    (SELECT public.get_user_role()) = 'teacher'
+    AND is_published IS NOT TRUE
+    AND EXISTS (
+      SELECT 1 FROM public.class_subjects cs
+       WHERE cs.class_id   = results.class_id
+         AND cs.subject_id = results.subject_id
+         AND cs.teacher_id = (SELECT public.get_my_teacher_id())
+    )
+  );
+
+DROP POLICY IF EXISTS "Teachers can update results for their class-subject combos" ON public.results;
+CREATE POLICY "Teachers can update results for their class-subject combos"
+  ON public.results FOR UPDATE
+  USING (
+    (SELECT public.get_user_role()) = 'teacher'
+    AND is_published IS NOT TRUE
+    AND EXISTS (
+      SELECT 1 FROM public.class_subjects cs
+       WHERE cs.class_id   = results.class_id
+         AND cs.subject_id = results.subject_id
+         AND cs.teacher_id = (SELECT public.get_my_teacher_id())
+    )
+  )
+  WITH CHECK (
+    (SELECT public.get_user_role()) = 'teacher'
+    AND is_published IS NOT TRUE
+    AND EXISTS (
+      SELECT 1 FROM public.class_subjects cs
+       WHERE cs.class_id   = results.class_id
+         AND cs.subject_id = results.subject_id
+         AND cs.teacher_id = (SELECT public.get_my_teacher_id())
+    )
+  );
+
+DROP POLICY IF EXISTS "Teachers can insert assessments for their classes"
+  ON public.non_scholastic_assessments;
+CREATE POLICY "Teachers can insert assessments for their classes"
+  ON public.non_scholastic_assessments FOR INSERT
+  WITH CHECK (
+    (SELECT public.get_user_role()) = 'teacher'
+    AND is_published IS NOT TRUE
+    AND class_id IN (SELECT public.get_my_class_ids())
+  );
+
+DROP POLICY IF EXISTS "Teachers can update assessments for their classes"
+  ON public.non_scholastic_assessments;
+CREATE POLICY "Teachers can update assessments for their classes"
+  ON public.non_scholastic_assessments FOR UPDATE
+  USING (
+    (SELECT public.get_user_role()) = 'teacher'
+    AND is_published IS NOT TRUE
+    AND class_id IN (SELECT public.get_my_class_ids())
+  )
+  WITH CHECK (
+    (SELECT public.get_user_role()) = 'teacher'
+    AND is_published IS NOT TRUE
+    AND class_id IN (SELECT public.get_my_class_ids())
+  );
+
+-- Retests change the final result, so they follow the marks rule. Deleting
+-- one is left to admins; no screen does it.
+DROP POLICY IF EXISTS "Teachers write supplementary_attempts for own classes" ON public.supplementary_attempts;
+CREATE POLICY "Teachers write supplementary_attempts for own classes"
+  ON public.supplementary_attempts FOR INSERT
+  WITH CHECK (
+    EXISTS (
+      SELECT 1 FROM public.class_subjects cs
+       WHERE cs.class_id   = supplementary_attempts.class_id
+         AND cs.subject_id = supplementary_attempts.subject_id
+         AND cs.teacher_id = (SELECT public.get_my_teacher_id())
+    )
+  );
+
+DROP POLICY IF EXISTS "Teachers update supplementary_attempts for own classes" ON public.supplementary_attempts;
+CREATE POLICY "Teachers update supplementary_attempts for own classes"
+  ON public.supplementary_attempts FOR UPDATE
+  USING (
+    EXISTS (
+      SELECT 1 FROM public.class_subjects cs
+       WHERE cs.class_id   = supplementary_attempts.class_id
+         AND cs.subject_id = supplementary_attempts.subject_id
+         AND cs.teacher_id = (SELECT public.get_my_teacher_id())
+    )
+  );
+
+DROP POLICY IF EXISTS "Teachers delete supplementary_attempts for own classes" ON public.supplementary_attempts;
+
+-- ─── 3. Report-card remarks ─────────────────────────────────────────────────
+-- The remarks route checks the class teacher and saves on the service role, so
+-- only admins need a direct write policy.
+DROP POLICY IF EXISTS "Teachers upsert remarks" ON public.student_remarks;
+DROP POLICY IF EXISTS "Teachers update remarks" ON public.student_remarks;
+DROP POLICY IF EXISTS "Admins insert remarks" ON public.student_remarks;
+CREATE POLICY "Admins insert remarks"
+  ON public.student_remarks FOR INSERT
+  WITH CHECK ((SELECT public.get_user_role()) = 'admin');
+DROP POLICY IF EXISTS "Admins update remarks" ON public.student_remarks;
+CREATE POLICY "Admins update remarks"
+  ON public.student_remarks FOR UPDATE
+  USING ((SELECT public.get_user_role()) = 'admin')
+  WITH CHECK ((SELECT public.get_user_role()) = 'admin');
+
+DROP POLICY IF EXISTS "Teachers read all remarks" ON public.student_remarks;
+CREATE POLICY "Teachers read all remarks"
+  ON public.student_remarks FOR SELECT
+  USING (
+    (SELECT public.get_user_role()) IN ('admin', 'teacher')
+    OR (SELECT public.has_editor_capability('results'))
+  );
+
+-- ─── 4. What families see ───────────────────────────────────────────────────
+-- A retest shows once its exam's result is published, not before.
+DROP POLICY IF EXISTS "Parents read supplementary_attempts for own children" ON public.supplementary_attempts;
+CREATE POLICY "Parents read supplementary_attempts for own children"
+  ON public.supplementary_attempts FOR SELECT
+  USING (
+    student_id IN (SELECT public.get_my_children_ids())
+    AND EXISTS (
+      SELECT 1 FROM public.results r
+       WHERE r.student_id   = supplementary_attempts.student_id
+         AND r.exam_type_id = supplementary_attempts.parent_exam_type_id
+         AND r.subject_id   = supplementary_attempts.subject_id
+         AND r.is_published = true
+    )
+  );
+
+DROP POLICY IF EXISTS "Students read own supplementary_attempts" ON public.supplementary_attempts;
+CREATE POLICY "Students read own supplementary_attempts"
+  ON public.supplementary_attempts FOR SELECT
+  USING (
+    student_id = (SELECT public.get_my_student_id())
+    AND EXISTS (
+      SELECT 1 FROM public.results r
+       WHERE r.student_id   = supplementary_attempts.student_id
+         AND r.exam_type_id = supplementary_attempts.parent_exam_type_id
+         AND r.subject_id   = supplementary_attempts.subject_id
+         AND r.is_published = true
+    )
+  );
+
+-- Class tests count towards the final result. They were readable only while
+-- the enrolment was 'active', so once a student was promoted the family's
+-- final result silently lost them and no longer matched the school's.
+DROP POLICY IF EXISTS "Students can read own published class_tests" ON public.class_tests;
+CREATE POLICY "Students can read own published class_tests"
+  ON public.class_tests FOR SELECT
+  USING (
+    is_published = true
+    AND class_id IN (
+      SELECT se.class_id FROM public.student_enrollments se
+       WHERE se.student_id = (SELECT public.get_my_student_id())
+         AND se.status IN ('active', 'passed', 'failed')
+    )
+  );
+
+DROP POLICY IF EXISTS "Parents can read children published class_tests" ON public.class_tests;
+CREATE POLICY "Parents can read children published class_tests"
+  ON public.class_tests FOR SELECT
+  USING (
+    is_published = true
+    AND class_id IN (
+      SELECT se.class_id FROM public.student_enrollments se
+       WHERE se.student_id IN (SELECT public.get_my_children_ids())
+         AND se.status IN ('active', 'passed', 'failed')
+    )
+  );
+
+-- ─── 5. Speed: check the role once per query, not once per row ──────────────
+DROP POLICY IF EXISTS "Admins full access to marksheet_publications" ON public.marksheet_publications;
+CREATE POLICY "Admins full access to marksheet_publications"
+  ON public.marksheet_publications FOR ALL
+  USING ((SELECT public.get_user_role()) = 'admin');
+
+DROP POLICY IF EXISTS "Teachers can read marksheet_publications for their classes" ON public.marksheet_publications;
+CREATE POLICY "Teachers can read marksheet_publications for their classes"
+  ON public.marksheet_publications FOR SELECT
+  USING (
+    (SELECT public.get_user_role()) = 'teacher'
+    AND class_id IN (SELECT public.get_my_class_ids())
+  );
+
+DROP POLICY IF EXISTS "Students read own remarks" ON public.student_remarks;
+CREATE POLICY "Students read own remarks"
+  ON public.student_remarks FOR SELECT
+  USING (
+    student_id = (SELECT public.get_my_student_id())
+    AND EXISTS (
+      SELECT 1 FROM public.results r
+       WHERE r.student_id   = student_remarks.student_id
+         AND r.exam_type_id = student_remarks.exam_type_id
+         AND r.is_published = true
+    )
+  );
+
+-- ─── 6. Indexes that only cost writes ───────────────────────────────────────
+-- Each is the leading column(s) of another index on the same table, which
+-- answers the same lookups. Every mark saved had to update both.
+DROP INDEX IF EXISTS public.idx_results_student_id;         -- results_student_id_subject_id_exam_type_id_key
+DROP INDEX IF EXISTS public.idx_results_class_id;           -- idx_results_class_exam
+DROP INDEX IF EXISTS public.idx_class_test_results_test;    -- class_test_results_unique
+DROP INDEX IF EXISTS public.idx_class_tests_class;          -- idx_class_tests_class_subject
+DROP INDEX IF EXISTS public.idx_nsa_student;                -- non_scholastic_assessments_unique
+DROP INDEX IF EXISTS public.idx_student_remarks_student;    -- student_remarks_student_id_exam_type_id_key
+DROP INDEX IF EXISTS public.idx_supplementary_attempts_student; -- supplementary_attempts_unique
+DROP INDEX IF EXISTS public.idx_ptm_notes_student;          -- ptm_notes_unique_per_date
+DROP INDEX IF EXISTS public.idx_result_masters_class_year;  -- result_masters_unique (identical)
+
+-- ─── 7. updated_at triggers, where missing ──────────────────────────────────
+-- Skips a table that already has any trigger calling an updated_at function,
+-- because the two databases name theirs differently.
+DO $mig$
+DECLARE
+  t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY[
+    'admit_card_templates', 'class_exam_configs', 'class_tests',
+    'exam_schedules', 'grade_scales', 'non_scholastic_sub_subjects',
+    'non_scholastic_subjects', 'pdf_footer_configs', 'pdf_header_configs',
+    'result_masters', 'student_elective_picks', 'student_remarks'
+  ]
+  LOOP
+    IF EXISTS (
+         SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = t
+            AND column_name = 'updated_at'
+       )
+       AND NOT EXISTS (
+         SELECT 1
+           FROM pg_trigger tg
+           JOIN pg_proc p ON p.oid = tg.tgfoid
+          WHERE tg.tgrelid = format('public.%I', t)::regclass
+            AND NOT tg.tgisinternal
+            AND p.proname LIKE '%updated_at%'
+       )
+    THEN
+      EXECUTE format(
+        'CREATE TRIGGER %I BEFORE UPDATE ON public.%I '
+        'FOR EACH ROW EXECUTE FUNCTION public.set_updated_at()',
+        'set_updated_at_' || t, t
+      );
+    END IF;
+  END LOOP;
+END
+$mig$;
+
+-- ============================================================
+-- STAFF STUDENT READS (Murlipura-local, migration-904) — overrides the
+-- migration 130 definition above with the two Murlipura-only CMS features.
+-- ============================================================
+CREATE OR REPLACE FUNCTION public.staff_can_read_students()
+RETURNS boolean
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+      FROM public.profiles p
+      JOIN public.editor_permissions ep ON ep.editor_id = p.id
+     WHERE p.id = auth.uid()
+       AND p.role = 'staff'
+       AND ep.feature_key NOT IN (
+         'gallery', 'articles', 'contact', 'site_media', 'disclosure',
+         'calendar', 'academic_years', 'exam_types', 'staff',
+         'prospectus', 'holiday_homework'
+       )
+  );
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.staff_can_read_students() FROM PUBLIC, anon;
+GRANT  EXECUTE ON FUNCTION public.staff_can_read_students() TO authenticated;

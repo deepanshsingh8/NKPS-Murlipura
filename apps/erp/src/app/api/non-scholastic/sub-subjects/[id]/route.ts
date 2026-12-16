@@ -67,25 +67,29 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
   let resolvedClassIds: string[] | undefined = undefined;
   if (parsed.data.class_ids !== undefined) {
     const newIds = parsed.data.class_ids;
-    // Replace existing scoping in two steps (delete-then-insert) — this table
-    // is small (≤ a few rows per sub-subject) so a transaction isn't worth a
-    // helper. Failures are logged; the row remains updated either way.
-    const { error: delErr } = await admin
+    // Add first, remove after. No links means "every class", so clearing them
+    // and then failing to add would show this indicator to the whole school.
+    const { error: linkErr } =
+      newIds.length === 0
+        ? { error: null }
+        : await admin.from("non_scholastic_sub_subject_classes").upsert(
+            newIds.map((class_id) => ({ sub_subject_id: id, class_id })),
+            { onConflict: "sub_subject_id,class_id", ignoreDuplicates: true }
+          );
+    let removed = admin
       .from("non_scholastic_sub_subject_classes")
       .delete()
       .eq("sub_subject_id", id);
-    if (delErr) {
-      console.error("[non-scholastic.sub-subjects.PATCH] clear links:", delErr);
-    }
     if (newIds.length > 0) {
-      const { error: linkErr } = await admin
-        .from("non_scholastic_sub_subject_classes")
-        .insert(
-          newIds.map((class_id) => ({ sub_subject_id: id, class_id }))
-        );
-      if (linkErr) {
-        console.error("[non-scholastic.sub-subjects.PATCH] re-insert links:", linkErr);
-      }
+      removed = removed.not("class_id", "in", `(${newIds.join(",")})`);
+    }
+    const failed = linkErr ?? (await removed).error;
+    if (failed) {
+      console.error("[non-scholastic.sub-subjects.PATCH] class links:", failed);
+      return NextResponse.json(
+        { error: "Saved, but the list of classes could not be updated. Try again." },
+        { status: 500 }
+      );
     }
     resolvedClassIds = newIds;
   } else {

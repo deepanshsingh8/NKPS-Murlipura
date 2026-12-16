@@ -17,7 +17,12 @@ import type {
 import { getReportCardData } from "@/lib/report-card";
 import { getPdfTemplate } from "@/lib/pdf-templates";
 import type { PdfFooter } from "@/lib/pdf-templates";
-import { computeFinalResult, computeRanksForClass } from "@/lib/final-result";
+import {
+  computeCohortFinalResults,
+  computeFinalResult,
+  computeRanksForClass,
+} from "@/lib/final-result";
+import { YEAR_ROSTER_STATUSES } from "@/lib/class-roster";
 import type { FinalResult } from "@nkps/shared/types";
 
 export const MARKSHEET_SCHEMA_VERSION = "v1";
@@ -81,7 +86,18 @@ export async function buildMarksheetSnapshot(
 ): Promise<MarksheetSnapshotV1 | null> {
   // includeUnpublished=true so finalize works before online publish happens
   // (admin flow: generate official printed marksheets ahead of portal release).
-  const data = await getReportCardData(supabase, studentId, null, {
+  //
+  // The session comes from the exam, not from today: a marksheet finalized
+  // after the new session starts must still show the class and attendance of
+  // the year the exam was sat in.
+  const { data: examRow, error: examErr } = await supabase
+    .from("exam_types")
+    .select("academic_year_id")
+    .eq("id", examTypeId)
+    .maybeSingle();
+  if (examErr) throw examErr;
+  if (!examRow) return null;
+  const data = await getReportCardData(supabase, studentId, examRow.academic_year_id as string, {
     includeUnpublished: true,
   });
   if (!data) return null;
@@ -107,9 +123,35 @@ export async function buildMarksheetSnapshot(
   };
 }
 
+export interface YearFinalCohort {
+  class_id: string;
+  results: Map<string, FinalResult | null>;
+  ranks: Map<string, number>;
+}
+
+/** Every student's final result and rank, read once for the whole class. */
+export async function loadYearFinalCohort(
+  supabase: SupabaseClient,
+  classId: string,
+  academicYearId: string,
+  studentIds: readonly string[]
+): Promise<YearFinalCohort> {
+  const { context, results } = await computeCohortFinalResults(supabase, {
+    class_id: classId,
+    academic_year_id: academicYearId,
+    student_ids: studentIds,
+  });
+  const ranks = await computeRanksForClass(supabase, {
+    class_id: classId,
+    academic_year_id: academicYearId,
+    context,
+  });
+  return { class_id: classId, results, ranks };
+}
+
 /**
  * Build a year-final snapshot. Returns null when:
- *   - the student isn't actively enrolled in any class for `academicYearId`,
+ *   - the student has no enrolment (or left) in any class for `academicYearId`,
  *   - no `result_master` is configured for that (class, year), or
  *   - `computeFinalResult` returns null (no marks recorded yet, or zero main
  *     subjects in the master).
@@ -121,20 +163,27 @@ export async function buildMarksheetSnapshot(
 export async function buildYearFinalSnapshot(
   supabase: SupabaseClient,
   studentId: string,
-  academicYearId: string
+  academicYearId: string,
+  /**
+   * Results and ranks of the whole class, when the caller is finalizing the
+   * class. Without it every student re-reads and re-ranks all their
+   * classmates, and the cost grows with the square of the class size.
+   */
+  cohort?: YearFinalCohort
 ): Promise<MarksheetSnapshotV2 | null> {
   // Multi-enrollment guard: if the student has more than one active row for
   // the year, the finalize path MUST stop and force the admin to resolve
   // before snapshotting. Silently picking one would freeze the wrong class
   // into the snapshot. Throw a recognizable error so the finalize loop can
   // catch it and surface a per-student message instead of failing silently.
-  const { data: enrollments } = await supabase
+  const { data: enrollments, error: enrollErr } = await supabase
     .from("student_enrollments")
     .select("class_id")
     .eq("student_id", studentId)
     .eq("academic_year_id", academicYearId)
-    .eq("status", "active");
-  if (!enrollments || enrollments.length === 0) return null;
+    .in("status", YEAR_ROSTER_STATUSES);
+  if (enrollErr) throw enrollErr;
+  if (enrollments.length === 0) return null;
   if (enrollments.length > 1) {
     throw new Error(
       `Student has ${enrollments.length} active enrollments for this year — set all but one to inactive before finalizing.`
@@ -152,18 +201,23 @@ export async function buildYearFinalSnapshot(
     .maybeSingle();
   if (!master) return null;
 
-  const finalResult = await computeFinalResult(supabase, {
-    student_id: studentId,
-    academic_year_id: academicYearId,
-  });
+  const shared = cohort?.class_id === classId ? cohort : null;
+  const finalResult = shared
+    ? (shared.results.get(studentId) ?? null)
+    : await computeFinalResult(supabase, {
+        student_id: studentId,
+        academic_year_id: academicYearId,
+      });
   if (!finalResult) return null;
 
   let withRank: FinalResult = finalResult;
   if (master.show_rank) {
-    const ranks = await computeRanksForClass(supabase, {
-      class_id: classId,
-      academic_year_id: academicYearId,
-    });
+    const ranks =
+      shared?.ranks ??
+      (await computeRanksForClass(supabase, {
+        class_id: classId,
+        academic_year_id: academicYearId,
+      }));
     withRank = { ...finalResult, rank: ranks.get(studentId) ?? null };
   }
 

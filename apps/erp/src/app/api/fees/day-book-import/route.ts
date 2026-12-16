@@ -14,6 +14,19 @@
 // A commit is refused while any row is in error or any class/head is unmapped,
 // so the operator always sees a clean preview before money moves.
 //
+// ── Money already entered by hand ───────────────────────────────────────────
+// Once the office starts taking payments on the fee desk, the same receipt can
+// exist twice: in the old software's day book and as a hand-entered ERP row.
+// A file receipt whose student, date and total match a hand-entered receipt
+// is reported "already in ERP" and skipped. A student with hand-entered money
+// that matches nothing in the file is held back for review — the two may be
+// the same rupees entered differently — unless the operator confirms.
+//
+// ── The bus fee ─────────────────────────────────────────────────────────────
+// A Transport / Bus Fee head is placed on the student's bus months, oldest
+// first, each priced the way the fee desk prices it (migration 140), and lands
+// on bus_stop_id + month like a bus payment taken at the desk.
+//
 // ── What makes a re-upload safe ────────────────────────────────────────────
 // The school re-exports the day book as the year goes on, so most of any later
 // file has already been imported. Every row carries `source_receipt_no` — the
@@ -24,6 +37,7 @@
 // rather than being written twice or silently ignored.
 
 import { NextRequest, NextResponse } from "next/server";
+import { dbErrorMessage, dbErrorResponse, logDbError } from "@nkps/shared/lib/api-errors";
 import { classSortOrder } from "@nkps/shared/lib/constants";
 import { randomUUID } from "node:crypto";
 import { verifyAdminOrEditorWithUser } from "@nkps/shared/lib/verify-admin";
@@ -41,15 +55,27 @@ import {
   resolveStreamId,
   streamIsMissing,
 } from "@nkps/shared/lib/stream-alias";
-import { resolveEffectiveFeeStructures, resolveStudentType } from "@/lib/fees";
+import {
+  resolveEffectiveFeeStructures,
+  resolveStudentType,
+  resolveTransportLine,
+  sessionMonthOf,
+  sessionMonths,
+} from "@/lib/fees";
 import {
   allocateStudentReceipts,
   buildImportReceiptNumber,
   groupScheduleByHead,
+  isTransportHead,
   normalizeHead,
+  TRANSPORT_HEAD,
+  type AllocatableBusMonth,
   type AllocatableStructure,
   type AllocationSlice,
 } from "@/lib/fee-allocation";
+import { loadSessionStopFees, loadTransportPeriods } from "@/lib/transport-history";
+import { fetchAllRows } from "@nkps/shared/lib/fetch-all-rows";
+import type { TransportDirection } from "@nkps/shared/types";
 
 export const maxDuration = 300; // 1,500+ receipts fan out to several thousand rows
 
@@ -61,8 +87,10 @@ type RowStatus =
   | "error"
   | "skip_zero"
   | "already_imported"
+  | "already_in_erp"
   | "conflict"
-  | "needs_review";
+  | "needs_review"
+  | "duplicate_in_file";
 
 interface RowResult {
   source_row: number;
@@ -177,6 +205,22 @@ export async function POST(req: NextRequest) {
     });
   }
 
+  // ── Right session? ───────────────────────────────────────────────────────
+  // Every safeguard against double-counting is scoped to the academic year:
+  // the old receipt series restarts each session, so "already imported" is
+  // looked up within the year picked here. Import a file into the wrong year
+  // and nothing collides — and when it is later imported into the right one,
+  // nothing collides either, so the money lands twice. Refuse the mistake
+  // up front, while it is still only a mistake.
+  const sessionMismatch = checkSession(parsed, {
+    name: academicYearName,
+    start_date: yearRow.start_date as string | null,
+    end_date: yearRow.end_date as string | null,
+  });
+  if (sessionMismatch) {
+    return NextResponse.json({ error: sessionMismatch }, { status: 400 });
+  }
+
   // ── Lookups, all in one round ────────────────────────────────────────────
   const [streamsRes, classesRes, studentsRes, structuresRes] = await Promise.all([
     // `kind` comes along so buildStreamLookup can skip wings (migration 118).
@@ -185,15 +229,44 @@ export async function POST(req: NextRequest) {
       .from("classes")
       .select("id, name, section, stream_id")
       .eq("academic_year_id", academicYearId),
-    admin.from("students").select("id, admission_no, full_name, father_name, admission_date"),
+    // Every student, paged. A single select stops at PostgREST's 1000-row cap
+    // without saying so, and a student past the cap would look missing: the
+    // preview would offer to create them, the commit would attach the money
+    // to the existing record anyway (admission_no is unique) — but with no
+    // check against their hand-entered fee-desk payments, which is how one
+    // payment gets into the ledger twice.
+    fetchAllRows<{
+      id: string;
+      admission_no: string | null;
+      full_name: string | null;
+      father_name: string | null;
+      admission_date: string | null;
+    }>((from, to) =>
+      admin
+        .from("students")
+        .select("id, admission_no, full_name, father_name, admission_date")
+        .order("id", { ascending: true })
+        .range(from, to)
+    ),
     admin
       .from("fee_structures")
       .select("*")
       .eq("academic_year_id", academicYearId)
       .eq("is_active", true),
   ]);
-  for (const res of [streamsRes, classesRes, studentsRes, structuresRes]) {
-    if (res.error) return NextResponse.json({ error: res.error.message }, { status: 500 });
+  for (const res of [streamsRes, classesRes, structuresRes]) {
+    if (res.error) return dbErrorResponse(res.error, "fees/day-book-import load lookups");
+  }
+  if (studentsRes.error || studentsRes.truncated) {
+    return NextResponse.json(
+      {
+        error:
+          "Could not read the full student list, so receipts cannot be matched " +
+          "to students safely. Nothing was imported — try again.",
+        details: studentsRes.error ?? undefined,
+      },
+      { status: 500 }
+    );
   }
 
   // Alias-aware: the file says "XI-Arts" and the school stores the stream as
@@ -254,11 +327,32 @@ export async function POST(req: NextRequest) {
   // somewhere. Heads the operator has mapped resolve to their target label.
   const headResolution = new Map<string, string>();
   const unmappedHeads = new Set<string>();
+  // Only a head that carries money on some receipt needs a home. A column
+  // that is zero all the way down — Practical Fee, in a file with no science
+  // practicals in it — has nothing to allocate, and blocking the whole import
+  // until it is mapped would only invite mapping it somewhere arbitrary.
+  // (The parser keeps a head on a receipt only when its amount is non-zero.)
+  const headsWithMoney = new Set(
+    parsed.receipts.flatMap((r) => r.heads.map((h) => h.head))
+  );
   for (const head of parsed.heads) {
     const mapped = headMappings[head] ?? head;
     headResolution.set(head, mapped);
-    if (!knownHeads.has(normalizeHead(mapped))) unmappedHeads.add(head);
+    if (!knownHeads.has(normalizeHead(mapped)) && !isTransportHead(mapped)) {
+      if (headsWithMoney.has(head)) {
+        unmappedHeads.add(head);
+      } else {
+        warnings.push(
+          `The "${head}" column is zero on every receipt, so it was ignored. ` +
+            `It is not a published fee head for ${academicYearName}.`
+        );
+      }
+    }
   }
+  const sessionMonthList =
+    yearRow.start_date && yearRow.end_date
+      ? sessionMonths(String(yearRow.start_date), String(yearRow.end_date))
+      : [];
 
   // ── Existing ledger state for this year ──────────────────────────────────
   // Two things are needed per student: what has already been imported (so a
@@ -267,10 +361,23 @@ export async function POST(req: NextRequest) {
   const {
     importedByReceipt,
     settledByStudentStructure,
+    settledByStudentBusMonth,
     nativeByStudent,
     error: ledgerError,
-  } = await loadLedgerState(admin, academicYearId);
+  } = await loadLedgerState(admin, academicYearId, sessionMonthList);
   if (ledgerError) return NextResponse.json({ error: ledgerError }, { status: 500 });
+
+  // The bus fee month by month for every student on the bus this year, only
+  // when the file carries a transport head at all.
+  const fileHasBusHead = parsed.receipts.some((r) =>
+    r.heads.some((h) => isTransportHead(headResolution.get(h.head) ?? h.head))
+  );
+  const busMonthsByStudent = fileHasBusHead
+    ? await loadBusMonths(admin, academicYearId, sessionMonthList)
+    : new Map<string, AllocatableBusMonth[]>();
+  if (busMonthsByStudent instanceof Error) {
+    return NextResponse.json({ error: busMonthsByStudent.message }, { status: 500 });
+  }
 
   // ── Classify every receipt ───────────────────────────────────────────────
   interface Resolved {
@@ -284,10 +391,35 @@ export async function POST(req: NextRequest) {
   const rowResults: RowResult[] = [];
   const resolved: Resolved[] = [];
   const toCreate = new Map<string, StudentToCreate>();
+  // Receipts of students with hand-entered money, decided once every receipt
+  // in the file has had its chance to match one of those entries.
+  const heldBack: Array<{ row: RowResult; entry: Resolved; studentId: string }> = [];
   const classSpecByKey = new Map<
     string,
     { name: string; section: string; stream_name: string | null }
   >();
+
+  // The section a receipt's class lands in. For a stream class the two
+  // systems letter sections differently: the old software can file XI
+  // Commerce as section "A" where the ERP calls it XI-C. The stream already
+  // says which class it is, so when exactly one class of that name carries
+  // that stream, use its section — otherwise the commit would create an
+  // empty "XI-A (Commerce)" beside the real XI-C, and every class list,
+  // register and timetable would show it.
+  const sectionFor = (norm: NormalizedClass, rawSection: string): string => {
+    const asGiven = (rawSection || "A").toUpperCase();
+    if (!norm.stream_name) return asGiven;
+    const sid = resolveStreamId(streamByName, norm.stream_name);
+    if (!sid || classesByKey.has(classKey(norm.class_name, asGiven, sid))) return asGiven;
+    const sameStream = [...classesByKey.values()].filter(
+      (c) =>
+        c.name.trim().toUpperCase() === norm.class_name.toUpperCase() && c.stream_id === sid
+    );
+    return sameStream.length === 1 ? sameStream[0].section.trim().toUpperCase() : asGiven;
+  };
+
+  // The first row seen for each old receipt number in this file.
+  const firstByReceipt = new Map<string, ParsedDayBookReceipt>();
 
   for (const r of parsed.receipts) {
     const base = baseRow(r);
@@ -304,6 +436,34 @@ export async function POST(req: NextRequest) {
       rowResults.push({ ...base, status: "error", message: "Receipt No is missing." });
       continue;
     }
+
+    // The same old receipt twice in one file — two exports pasted together,
+    // or a row copied by hand. Every check below looks only at what is
+    // already saved, so both copies would pass: the second would carry on
+    // down the student's instalments and could put part of the same money in
+    // the ledger twice. An exact repeat is counted once; a repeat that
+    // disagrees means one of the two rows is wrong, and blocks the import.
+    const firstCopy = firstByReceipt.get(r.receipt_no);
+    if (firstCopy) {
+      if (sameReceipt(firstCopy, r)) {
+        rowResults.push({
+          ...base,
+          status: "duplicate_in_file",
+          message: `Repeats row ${firstCopy.source_row} exactly — counted once, not twice.`,
+        });
+      } else {
+        rowResults.push({
+          ...base,
+          status: "error",
+          message:
+            `Receipt No ${r.receipt_no} also appears on row ${firstCopy.source_row} with a ` +
+            `different student, date or amount. One of the two rows is wrong — correct ` +
+            `the file, then preview again.`,
+        });
+      }
+      continue;
+    }
+    firstByReceipt.set(r.receipt_no, r);
 
     // Zero-value receipts: fee_payments_amount_positive forbids a non-waiver
     // zero row, and they contribute nothing to any total, so they are skipped
@@ -358,7 +518,7 @@ export async function POST(req: NextRequest) {
       continue;
     }
 
-    const section = (r.raw_section || "A").toUpperCase();
+    const section = sectionFor(norm, r.raw_section);
     const sKey = `${norm.class_name}::${section}::${norm.stream_name ?? ""}`;
     if (!classSpecByKey.has(sKey)) {
       classSpecByKey.set(sKey, {
@@ -434,33 +594,77 @@ export async function POST(req: NextRequest) {
       matchedBy = "will_create";
     }
 
-    // A student with money already entered natively this session is held back:
-    // the file and the ERP may be describing the same rupees, and silent
-    // double-counting is the one failure that is hard to spot afterwards.
-    const native = student ? nativeByStudent.get(student.id) : undefined;
-    if (native && !includeNeedsReview) {
-      rowResults.push({
-        ...base,
-        status: "needs_review",
-        matched_by: matchedBy,
-        message:
-          `This student already has ${native.rows} payment(s) totalling ` +
-          `₹${native.total.toLocaleString("en-IN")} entered directly in the ERP ` +
-          `for ${academicYearName}. Excluded until you confirm they are not the ` +
-          `same money.`,
-      });
-      continue;
-    }
-
-    rowResults.push({ ...base, status: "ok", matched_by: matchedBy });
-    resolved.push({
+    const entry: Resolved = {
       src: r,
       student_id: student?.id ?? null,
       admission_no: admKey,
       norm,
       section,
-    });
+    };
+
+    // Money already entered by hand on the fee desk. The same receipt — same
+    // student, same day, same total — is skipped outright; it is in the
+    // ledger already, just not under its old receipt number. Anything else
+    // for a student with hand-entered money is held back until the whole
+    // file has been read, then decided below.
+    const native = student ? nativeByStudent.get(student.id) ?? [] : [];
+    if (native.length > 0) {
+      const twin = native.find(
+        (n) =>
+          !n.matched &&
+          n.date === r.payment_date &&
+          Math.round((n.total - r.total) * 100) === 0
+      );
+      if (twin) {
+        twin.matched = true;
+        rowResults.push({
+          ...base,
+          status: "already_in_erp",
+          matched_by: matchedBy,
+          message:
+            `Already entered by hand in the ERP as receipt ${twin.receipt_number} ` +
+            `(₹${twin.total.toLocaleString("en-IN")} on ${twin.date}). Skipped, so ` +
+            `it is not counted twice.`,
+        });
+        continue;
+      }
+      if (!includeNeedsReview) {
+        heldBack.push({
+          row: { ...base, status: "needs_review", matched_by: matchedBy },
+          entry,
+          studentId: student!.id,
+        });
+        continue;
+      }
+    }
+
+    rowResults.push({ ...base, status: "ok", matched_by: matchedBy });
+    resolved.push(entry);
   }
+
+  // A held-back receipt imports after all when every hand-entered payment of
+  // its student was matched by some receipt in the file: the ERP then holds
+  // nothing the file does not explain. Otherwise it stays out, and the row
+  // names the hand-entered payments the operator has to account for.
+  for (const h of heldBack) {
+    const unmatched = (nativeByStudent.get(h.studentId) ?? []).filter((n) => !n.matched);
+    if (unmatched.length === 0) {
+      h.row.status = "ok";
+      resolved.push(h.entry);
+    } else {
+      const list = unmatched
+        .slice(0, 4)
+        .map((n) => `${n.receipt_number} ₹${n.total.toLocaleString("en-IN")} on ${n.date}`)
+        .join("; ");
+      h.row.message =
+        `This student has ${unmatched.length} payment(s) entered by hand in the ERP ` +
+        `for ${academicYearName} that match no receipt in this file: ${list}` +
+        `${unmatched.length > 4 ? "; …" : ""}. Held back in case they are the same ` +
+        `money. Check the student's Payment History, then tick "import their receipts too".`;
+    }
+    rowResults.push(h.row);
+  }
+  rowResults.sort((a, b) => a.source_row - b.source_row);
 
   // ── Classes that would be created ────────────────────────────────────────
   const willCreateStreams: string[] = [];
@@ -492,6 +696,8 @@ export async function POST(req: NextRequest) {
     toCreate,
     headResolution,
     settledByStudentStructure,
+    settledByStudentBusMonth,
+    busMonthsByStudent,
     year: {
       start_date: yearRow.start_date as string,
       end_date: yearRow.end_date as string,
@@ -550,7 +756,9 @@ export async function POST(req: NextRequest) {
       rows: rowResults,
       unmapped_classes: [...unmappedClasses],
       unmapped_heads: [...unmappedHeads],
-      known_heads: [...new Set(structures.map((s) => s.fee_type))].sort(),
+      // The bus fee is a head too, though it lives on bus stops, not the
+      // schedule — a "Bus Fee" column is mapped to it.
+      known_heads: [...new Set([...structures.map((s) => s.fee_type), TRANSPORT_HEAD])].sort(),
       students_to_create: [...toCreate.values()],
       reconciliation,
       warnings,
@@ -636,7 +844,16 @@ export async function POST(req: NextRequest) {
       .upsert(chunk, { onConflict: "receipt_number", ignoreDuplicates: true })
       .select("id");
     if (error) {
-      insertErrors.push(error.message);
+      // Several bus months of one receipt share the pre-141 idempotency key.
+      const oldIndex =
+        error.code === "23505" && /source_receipt_unique/.test(error.message ?? "");
+      insertErrors.push(
+        oldIndex
+          ? `Records ${i + 1}–${i + chunk.length}: the database still has the old ` +
+            `receipt index — run migration 141 (scripts/migrations/erp/` +
+            `migration-141-source-receipt-bus-months.sql), then import again.`
+          : `Records ${i + 1}–${i + chunk.length}: ${dbErrorMessage(error, "fees/day-book-import insert")}`
+      );
       continue;
     }
     const n = (data ?? []).length;
@@ -662,7 +879,12 @@ export async function POST(req: NextRequest) {
     source_period_end: parsed.period_end,
     row_count: parsed.receipts.length,
     created_count: committed,
-    skipped_count: counts.already_imported + counts.skip_zero + skippedConflicts,
+    skipped_count:
+      counts.already_imported +
+      counts.already_in_erp +
+      counts.skip_zero +
+      counts.duplicate_in_file +
+      skippedConflicts,
     amount_total: amountTotal,
     control_totals: {
       file: parsed.control,
@@ -674,9 +896,9 @@ export async function POST(req: NextRequest) {
   // The receipts are in and correct; a missing registry row costs the revert
   // button, not the money. Surface it instead of failing the whole import.
   if (batchErr) {
+    logDbError(batchErr, "fees/day-book-import register batch");
     warnings.push(
-      `Payments were imported, but the batch could not be registered ` +
-        `(${batchErr.message}). Batch id: ${batchId} — keep it for a revert.`
+      `Payments were imported, but the batch could not be registered. Batch id: ${batchId} — keep it for a revert.`
     );
   }
 
@@ -737,6 +959,64 @@ function nameLookupKey(fullName: string, fatherName: string | null): string | nu
   return `${a}|${b}`;
 }
 
+/** True when two rows of one file record the same receipt identically. */
+function sameReceipt(a: ParsedDayBookReceipt, b: ParsedDayBookReceipt): boolean {
+  const heads = (r: ParsedDayBookReceipt) =>
+    r.heads
+      .map((h) => `${h.head}=${Math.round(h.amount * 100)}`)
+      .sort()
+      .join("|");
+  return (
+    normalizeAdmissionNo(a.admission_no ?? "") === normalizeAdmissionNo(b.admission_no ?? "") &&
+    a.payment_date === b.payment_date &&
+    Math.round(a.total * 100) === Math.round(b.total * 100) &&
+    heads(a) === heads(b)
+  );
+}
+
+/** "2026-09-01" → "01-09-2026", the way the office writes dates. */
+function displayDate(iso: string): string {
+  return iso.slice(0, 10).split("-").reverse().join("-");
+}
+
+/**
+ * Why this file cannot be the selected session's day book, or null.
+ *
+ * The title line names the session when the file has one ("Session :
+ * 2026-2027"), and its first year must be the selected year's. Failing that,
+ * the receipt dates decide. A day book opens with admissions taken a few
+ * weeks before 1 April — the 2026-27 export starts on 14 March — so a few
+ * receipts outside the year are normal; most of the file outside it means the
+ * wrong session is selected.
+ */
+function checkSession(
+  parsed: ReturnType<typeof parseHeadWiseDayBook>,
+  year: { name: string; start_date: string | null; end_date: string | null }
+): string | null {
+  const yearFirst = year.name.match(/(\d{4})/)?.[1] ?? null;
+  const fileFirst = parsed.session_label?.match(/^(\d{4})/)?.[1] ?? null;
+  if (yearFirst && fileFirst && yearFirst !== fileFirst) {
+    return (
+      `This file is the day book for session ${parsed.session_label}, but ${year.name} ` +
+      `is selected. Select the matching session, then preview again. Nothing was imported.`
+    );
+  }
+
+  if (!year.start_date || !year.end_date) return null;
+  const start = year.start_date.slice(0, 10);
+  const end = year.end_date.slice(0, 10);
+  const dated = parsed.receipts.filter((r) => r.payment_date);
+  const outside = dated.filter((r) => r.payment_date! < start || r.payment_date! > end);
+  if (dated.length > 0 && outside.length * 2 > dated.length) {
+    return (
+      `${outside.length} of the ${dated.length} receipts in this file are dated outside ` +
+      `${year.name} (${displayDate(start)} to ${displayDate(end)}). Check that the right ` +
+      `session is selected, then preview again. Nothing was imported.`
+    );
+  }
+  return null;
+}
+
 function minDate(a: string | null, b: string): string {
   return a && a < b ? a : b;
 }
@@ -761,8 +1041,10 @@ function tally(rows: RowResult[]) {
     error: 0,
     skip_zero: 0,
     already_imported: 0,
+    already_in_erp: 0,
     conflict: 0,
     needs_review: 0,
+    duplicate_in_file: 0,
   };
   for (const r of rows) c[r.status] += 1;
   return c;
@@ -774,8 +1056,10 @@ function emptySummary() {
     error: 0,
     skip_zero: 0,
     already_imported: 0,
+    already_in_erp: 0,
     conflict: 0,
     needs_review: 0,
+    duplicate_in_file: 0,
     total_rows: 0,
     dry_run: true,
     committed: false,
@@ -825,11 +1109,34 @@ type AdminClient = NonNullable<
   Awaited<ReturnType<typeof verifyAdminOrEditorWithUser>>
 >["admin"];
 
-/** Existing ledger state for the year, in three shapes the run needs. */
-async function loadLedgerState(admin: AdminClient, academicYearId: string) {
+/** A payment taken on the fee desk, as one receipt (its rows summed). */
+interface NativeReceipt {
+  receipt_number: string;
+  /** YYYY-MM-DD */
+  date: string;
+  total: number;
+  rows: number;
+  /** Set once a receipt in the file is found to be this same payment. */
+  matched: boolean;
+}
+
+/** Existing ledger state for the year, in the shapes the run needs. */
+async function loadLedgerState(
+  admin: AdminClient,
+  academicYearId: string,
+  sessionMonthList: string[]
+) {
   const importedByReceipt = new Map<string, { total: number; rows: number }>();
   const settledByStudentStructure = new Map<string, Map<string, number>>();
-  const nativeByStudent = new Map<string, { total: number; rows: number }>();
+  const settledByStudentBusMonth = new Map<string, Map<string, number>>();
+  const nativeByStudent = new Map<string, NativeReceipt[]>();
+  const fail = (error: string) => ({
+    importedByReceipt,
+    settledByStudentStructure,
+    settledByStudentBusMonth,
+    nativeByStudent,
+    error,
+  });
 
   // PostgREST caps a page at 1000 rows; a full session runs to several
   // thousand payments, so page explicitly rather than silently truncating —
@@ -839,7 +1146,7 @@ async function loadLedgerState(admin: AdminClient, academicYearId: string) {
     const { data, error } = await admin
       .from("fee_payments")
       .select(
-        "student_id, fee_structure_id, bus_stop_id, amount_paid, waiver_amount, refund_amount, status, source, source_receipt_no"
+        "student_id, fee_structure_id, bus_stop_id, amount_paid, waiver_amount, refund_amount, status, source, source_receipt_no, receipt_number, payment_date, month, payment_method"
       )
       .eq("academic_year_id", academicYearId)
       // Ordered by id so the pages are disjoint: LIMIT/OFFSET without a total
@@ -847,7 +1154,7 @@ async function loadLedgerState(admin: AdminClient, academicYearId: string) {
       // double-count a receipt as already imported and drop a real one.
       .order("id", { ascending: true })
       .range(from, from + PAGE - 1);
-    if (error) return { importedByReceipt, settledByStudentStructure, nativeByStudent, error: error.message };
+    if (error) return fail(dbErrorMessage(error, "fees/day-book-import ledger"));
     const rows = data ?? [];
 
     for (const p of rows) {
@@ -864,12 +1171,28 @@ async function loadLedgerState(admin: AdminClient, academicYearId: string) {
           rows: prev.rows + 1,
         });
       }
-      if (p.source === "erp_native" && counts) {
-        const prev = nativeByStudent.get(p.student_id as string) ?? { total: 0, rows: 0 };
-        nativeByStudent.set(p.student_id as string, {
-          total: prev.total + Number(p.amount_paid ?? 0),
-          rows: prev.rows + 1,
-        });
+      // Hand-entered money, one entry per receipt: a collection covering
+      // several fees is several rows sharing a receipt number with a /1, /2…
+      // suffix, and the day book knows it as one receipt for the total. A
+      // discount is not money received, so it is not a receipt to match.
+      if (p.source === "erp_native" && counts && p.payment_method !== "waiver") {
+        const list = nativeByStudent.get(p.student_id as string) ?? [];
+        const receiptNo = String(p.receipt_number ?? "").replace(/\/\d+$/, "") || "(no receipt no.)";
+        const date = String(p.payment_date ?? "").slice(0, 10);
+        const cur = list.find((n) => n.receipt_number === receiptNo && n.date === date);
+        if (cur) {
+          cur.total = Math.round((cur.total + Number(p.amount_paid ?? 0)) * 100) / 100;
+          cur.rows += 1;
+        } else {
+          list.push({
+            receipt_number: receiptNo,
+            date,
+            total: Number(p.amount_paid ?? 0),
+            rows: 1,
+            matched: false,
+          });
+        }
+        nativeByStudent.set(p.student_id as string, list);
       }
       const target = (p.fee_structure_id ?? p.bus_stop_id) as string | null;
       if (target && counts) {
@@ -878,12 +1201,90 @@ async function loadLedgerState(admin: AdminClient, academicYearId: string) {
         perStudent.set(target, (perStudent.get(target) ?? 0) + Math.round(settled * 100));
         settledByStudentStructure.set(p.student_id as string, perStudent);
       }
+      // Bus money by the month it names, whichever stop it was taken at — the
+      // bus waterfall starts on top of it.
+      if (p.bus_stop_id && counts) {
+        const key = sessionMonthOf(p.month as string | null, sessionMonthList);
+        if (key) {
+          const perStudent =
+            settledByStudentBusMonth.get(p.student_id as string) ?? new Map<string, number>();
+          perStudent.set(key, (perStudent.get(key) ?? 0) + Math.round(settled * 100));
+          settledByStudentBusMonth.set(p.student_id as string, perStudent);
+        }
+      }
     }
 
     if (rows.length < PAGE) break;
   }
 
-  return { importedByReceipt, settledByStudentStructure, nativeByStudent, error: null as string | null };
+  return {
+    importedByReceipt,
+    settledByStudentStructure,
+    settledByStudentBusMonth,
+    nativeByStudent,
+    error: null as string | null,
+  };
+}
+
+/**
+ * Every student's bus months for the year, priced exactly as the fee desk
+ * prices them: from the transport history where there is one, else the
+ * current arrangement, and nothing for a month the bus does not run.
+ */
+async function loadBusMonths(
+  admin: AdminClient,
+  academicYearId: string,
+  sessionMonthList: string[]
+): Promise<Map<string, AllocatableBusMonth[]> | Error> {
+  type Enrollment = {
+    id: string;
+    student_id: string;
+    has_transport: boolean | null;
+    bus_stop_id: string | null;
+    transport_direction: TransportDirection | null;
+    transport_fee_override: number | string | null;
+    students: { admission_date: string | null } | { admission_date: string | null }[] | null;
+  };
+  const [enrollments, periods, session] = await Promise.all([
+    fetchAllRows<Enrollment>((from, to) =>
+      admin
+        .from("student_enrollments")
+        .select(
+          "id, student_id, has_transport, bus_stop_id, transport_direction, transport_fee_override, students(admission_date)"
+        )
+        .eq("academic_year_id", academicYearId)
+        .order("id", { ascending: true })
+        .range(from, to)
+    ),
+    loadTransportPeriods(admin, { academicYearId }),
+    loadSessionStopFees(admin, academicYearId),
+  ]);
+  if (enrollments.error) {
+    return new Error(`Failed to load transport enrollments: ${enrollments.error}`);
+  }
+  if (session.error) return new Error(`Failed to load the bus stop fees: ${session.error}`);
+
+  const out = new Map<string, AllocatableBusMonth[]>();
+  for (const e of enrollments.data) {
+    const line = resolveTransportLine({
+      hasTransport: Boolean(e.has_transport),
+      busStopId: e.bus_stop_id,
+      direction: e.transport_direction ?? "both",
+      feeOverride: e.transport_fee_override != null ? Number(e.transport_fee_override) : null,
+      stopFees: session.stopFees,
+      transportPeriods: periods.get(e.id) ?? [],
+      sessionMonthList,
+      // A bus receipt is placed only on months the student is charged for.
+      admissionDate:
+        (Array.isArray(e.students) ? e.students[0] : e.students)?.admission_date ?? null,
+    });
+    if (!line?.month_fees) continue;
+    const months = line.month_fees
+      .filter((m) => m.amount > 0 && m.bus_stop_id)
+      .map((m) => ({ month: m.month, amount: Number(m.amount), bus_stop_id: m.bus_stop_id! }));
+    if (months.length > 0) out.set(e.student_id, months);
+  }
+  return out;
 }
 
 async function materializeClasses(
@@ -925,7 +1326,7 @@ async function materializeClasses(
       .from("streams")
       .insert(missingStreams.map((name) => ({ name, kind: "stream" })))
       .select("id, name");
-    if (error) return { error: `Failed to create streams: ${error.message}` };
+    if (error) return { error: `Failed to create streams: ${dbErrorMessage(error, "fees/day-book-import")}` };
     for (const s of data ?? []) {
       const fresh = buildStreamLookup([{ id: s.id as string, name: String(s.name) }]);
       for (const [k, v] of fresh) if (!streamByName.has(k)) streamByName.set(k, v);
@@ -951,7 +1352,7 @@ async function materializeClasses(
       .from("classes")
       .insert(toInsert)
       .select("id, name, section, stream_id");
-    if (error) return { error: `Failed to create classes: ${error.message}` };
+    if (error) return { error: `Failed to create classes: ${dbErrorMessage(error, "fees/day-book-import")}` };
     for (const c of data ?? []) {
       classesByKey.set(classKey(c.name as string, c.section as string, c.stream_id as string | null), {
         id: c.id as string,
@@ -1001,7 +1402,7 @@ async function createStubStudents(
   const { error: insErr } = await admin
     .from("students")
     .upsert(studentRows, { onConflict: "admission_no", ignoreDuplicates: true });
-  if (insErr) return { error: `Failed to create students: ${insErr.message}`, byAdmissionNo, warnings };
+  if (insErr) return { error: `Failed to create students: ${dbErrorMessage(insErr, "fees/day-book-import")}`, byAdmissionNo, warnings };
 
   // Re-read rather than trusting the insert's return: ignoreDuplicates omits
   // rows that already existed, and we need an id for every one of them.
@@ -1012,7 +1413,7 @@ async function createStubStudents(
       "admission_no",
       toCreate.map((s) => s.admission_no)
     );
-  if (readErr) return { error: `Failed to read back students: ${readErr.message}`, byAdmissionNo, warnings };
+  if (readErr) return { error: `Failed to read back students: ${dbErrorMessage(readErr, "fees/day-book-import")}`, byAdmissionNo, warnings };
 
   for (const s of reread ?? []) {
     byAdmissionNo.set(normalizeAdmissionNo(String(s.admission_no)), {
@@ -1063,7 +1464,7 @@ async function createStubStudents(
         ignoreDuplicates: true,
       });
     if (error) {
-      return { error: `Failed to create enrollments: ${error.message}`, byAdmissionNo, warnings };
+      return { error: `Failed to create enrollments: ${dbErrorMessage(error, "fees/day-book-import")}`, byAdmissionNo, warnings };
     }
 
     const history = enrollments.map((e) => ({
@@ -1079,7 +1480,7 @@ async function createStubStudents(
     const { error: histErr } = await admin.from("student_status_history").insert(history);
     // The enrollment carries the same reason on its cache columns, so a failed
     // history write loses the audit row, not the explanation.
-    if (histErr) warnings.push(`Status history was not recorded: ${histErr.message}`);
+    if (histErr) warnings.push(`Status history was not recorded: ${dbErrorMessage(histErr, "fees/day-book-import status history")}`);
   }
 
   return { error: null as string | null, byAdmissionNo, warnings };
@@ -1097,9 +1498,14 @@ function buildPaymentRow(args: {
   const { studentId, academicYearId, yearPrefix, slice, src, recordedBy, batchId } = args;
   const isCheque = src.payment_method === "cheque";
 
+  const isBus = Boolean(slice.bus_stop_id);
   const remarkParts = [
     `Day Book import · original receipt #${src.receipt_no}`,
-    slice.instalment_name ? `${slice.head} · ${slice.instalment_name}` : slice.head,
+    isBus
+      ? `${slice.head} · ${slice.month}`
+      : slice.instalment_name
+        ? `${slice.head} · ${slice.instalment_name}`
+        : slice.head,
   ];
   if (slice.over_allocated) {
     remarkParts.push("Paid beyond the published schedule for this head.");
@@ -1108,12 +1514,15 @@ function buildPaymentRow(args: {
 
   return {
     student_id: studentId,
-    fee_structure_id: slice.fee_structure_id,
+    fee_structure_id: isBus ? null : slice.fee_structure_id,
+    bus_stop_id: isBus ? slice.bus_stop_id : null,
     academic_year_id: academicYearId,
     amount_paid: slice.amount,
     payment_method: src.payment_method,
     payment_date: src.payment_date,
-    month: slice.month_label ?? null,
+    // A bus slice names the month it settles, as a desk payment does; an
+    // instalment slice carries the schedule's label.
+    month: isBus ? slice.month ?? null : slice.month_label ?? null,
     receipt_number: buildImportReceiptNumber(yearPrefix, src.receipt_no, slice.slice_no),
     source_receipt_no: src.receipt_no,
     status: slice.partial ? "partial" : "paid",
@@ -1154,6 +1563,8 @@ function allocate(args: {
   toCreate: Map<string, StudentToCreate>;
   headResolution: Map<string, string>;
   settledByStudentStructure: Map<string, Map<string, number>>;
+  settledByStudentBusMonth: Map<string, Map<string, number>>;
+  busMonthsByStudent: Map<string, AllocatableBusMonth[]>;
   year: { start_date: string; end_date: string };
 }): {
   slices: AllocationSlice[];
@@ -1168,6 +1579,8 @@ function allocate(args: {
     toCreate,
     headResolution,
     settledByStudentStructure,
+    settledByStudentBusMonth,
+    busMonthsByStudent,
     year,
   } = args;
 
@@ -1239,6 +1652,12 @@ function allocate(args: {
       // A student who does not exist yet has no ledger to stack on.
       alreadyFilledPaise: first.student_id
         ? settledByStudentStructure.get(first.student_id)
+        : undefined,
+      // A student still to be created has no enrollment, so no bus months: a
+      // transport head on their receipt is reported, not guessed.
+      busMonths: first.student_id ? busMonthsByStudent.get(first.student_id) : undefined,
+      busAlreadyFilledPaise: first.student_id
+        ? settledByStudentBusMonth.get(first.student_id)
         : undefined,
     });
 

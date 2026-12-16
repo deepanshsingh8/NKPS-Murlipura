@@ -28,6 +28,7 @@ import {
   DialogTrigger,
 } from "@nkps/shared/components/ui/dialog";
 import { Button } from "@nkps/shared/components/ui/button";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
 import { Badge } from "@nkps/shared/components/ui/badge";
 import { Label } from "@nkps/shared/components/ui/label";
 import {
@@ -40,7 +41,6 @@ import {
 } from "@nkps/shared/components/ui/table";
 import {
   Upload,
-  Loader2,
   CheckCircle2,
   AlertTriangle,
   History,
@@ -296,18 +296,17 @@ export function HistoricalFeesImportDialog({
                   {(file.size / 1024).toFixed(1)} KB
                 </p>
               </div>
-              <Button
+              <ProgressButton
                 type="button"
                 size="sm"
                 onClick={() => runImport(true)}
-                disabled={previewing || committing || !academicYearId}
+                pending={previewing}
+                pendingLabel="Checking file…"
+                disabled={committing || !academicYearId}
                 className="bg-navy-900 text-white hover:bg-navy-900/90"
               >
-                {previewing ? (
-                  <Loader2 className="h-4 w-4 animate-spin mr-2" />
-                ) : null}
                 Preview
-              </Button>
+              </ProgressButton>
             </div>
           )}
 
@@ -499,19 +498,17 @@ export function HistoricalFeesImportDialog({
           <DialogClose render={<Button type="button" variant="outline" />}>
             Close
           </DialogClose>
-          <Button
+          <ProgressButton
             type="button"
             onClick={() => runImport(false)}
-            disabled={!canCommit || committing}
+            pending={committing}
+            pendingLabel="Importing payments…"
+            disabled={!canCommit}
             className="bg-navy-900 text-white hover:bg-navy-900/90"
           >
-            {committing ? (
-              <Loader2 className="h-4 w-4 animate-spin mr-2" />
-            ) : (
-              <Upload className="h-4 w-4 mr-2" />
-            )}
+            <Upload className="h-4 w-4 mr-2" />
             Import {summary?.payments_to_create ?? 0} payments
-          </Button>
+          </ProgressButton>
         </DialogFooter>
       </DialogContent>
     </Dialog>

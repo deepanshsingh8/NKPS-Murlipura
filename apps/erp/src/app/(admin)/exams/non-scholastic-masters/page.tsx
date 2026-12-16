@@ -30,15 +30,18 @@ import {
   SelectValue,
 } from "@nkps/shared/components/ui/select";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@nkps/shared/components/ui/tabs";
+import { Switch } from "@nkps/shared/components/ui/switch";
+import { HoldButton } from "@nkps/shared/components/ui/hold-button";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import {
   Plus,
   Pencil,
   Trash2,
-  Loader2,
   AlertTriangle,
   ChevronRight,
 } from "lucide-react";
 import { toast } from "sonner";
+import { Bone } from "@/components/exams/Bones";
 
 interface Subject {
   id: string;
@@ -331,14 +334,6 @@ export default function NonScholasticMastersPage() {
     await Promise.all([fetchSubSubjects(), fetchSubjects()]);
   };
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-6 w-6 animate-spin" />
-      </div>
-    );
-  }
-
   const scaleNameById = new Map(scaleOptions.map((s) => [s.id, s.name]));
   const subjectNameById = new Map(subjects.map((s) => [s.id, s.name]));
 
@@ -355,209 +350,213 @@ export default function NonScholasticMastersPage() {
         </p>
       </div>
 
-      <Tabs
-        value={activeTab}
-        onValueChange={(v) => setActiveTab(v as typeof activeTab)}
-      >
-        <TabsList>
-          <TabsTrigger value="subjects">
-            Subjects ({subjects.length})
-          </TabsTrigger>
-          <TabsTrigger value="sub_subjects">
-            Sub-Subjects ({subSubjects.length})
-          </TabsTrigger>
-        </TabsList>
+      <SkeletonHandoff loading={loading} skeleton={<SubjectBones />}>
+        {() => (
+          <Tabs
+            value={activeTab}
+            onValueChange={(v) => setActiveTab(v as typeof activeTab)}
+          >
+            <TabsList>
+              <TabsTrigger value="subjects">
+                Subjects ({subjects.length})
+              </TabsTrigger>
+              <TabsTrigger value="sub_subjects">
+                Sub-Subjects ({subSubjects.length})
+              </TabsTrigger>
+            </TabsList>
 
-        <TabsContent value="subjects" className="mt-4 space-y-3">
-          <div className="flex justify-end">
-            <Button
-              onClick={openCreateSubject}
-              className="bg-navy-900 text-white hover:bg-navy-900/90"
-            >
-              <Plus className="h-4 w-4 mr-2" />
-              New Subject
-            </Button>
-          </div>
-
-          {subjects.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-gray-300 dark:border-gray-700 p-10 text-center">
-              <p className="text-gray-500 dark:text-gray-400 text-sm">
-                No non-scholastic subjects yet. Create the first one to start
-                organizing sub-skills.
-              </p>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-              {subjects.map((s) => (
-                <Card
-                  key={s.id}
-                  className="bg-white dark:bg-card rounded-2xl"
+            <TabsContent value="subjects" className="mt-4 space-y-3">
+              <div className="flex justify-end">
+                <Button
+                  onClick={openCreateSubject}
+                  className="bg-navy-900 text-white hover:bg-navy-900/90"
                 >
-                  <CardHeader className="pb-3">
-                    <div className="flex items-start justify-between gap-2">
-                      <CardTitle className="text-base font-heading flex items-center gap-2">
-                        {s.name}
-                        {!s.is_active && (
-                          <Badge variant="outline" className="text-[10px]">
-                            Inactive
-                          </Badge>
-                        )}
-                      </CardTitle>
-                    </div>
-                    <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-                      {s.sub_subject_count} sub-subject
-                      {s.sub_subject_count === 1 ? "" : "s"}
-                    </p>
-                  </CardHeader>
-                  <CardContent className="pt-0 flex gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => openEditSubject(s)}
-                      className="flex-1"
-                    >
-                      <Pencil className="h-3.5 w-3.5 mr-1.5" />
-                      Edit
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => {
-                        setActiveTab("sub_subjects");
-                        openCreateSubSubject(s.id);
-                      }}
-                    >
-                      <Plus className="h-3.5 w-3.5 mr-1" />
-                      Sub
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => setDeleteSubjectTarget(s)}
-                      className="text-red-600 dark:text-red-400 border-red-200 hover:bg-red-50 dark:border-red-900 dark:hover:bg-red-950/30"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
-                  </CardContent>
-                </Card>
-              ))}
-            </div>
-          )}
-        </TabsContent>
+                  <Plus className="h-4 w-4 mr-2" />
+                  New Subject
+                </Button>
+              </div>
 
-        <TabsContent value="sub_subjects" className="mt-4 space-y-3">
-          <div className="flex justify-end">
-            <Button
-              onClick={() => openCreateSubSubject()}
-              disabled={subjects.length === 0}
-              className="bg-navy-900 text-white hover:bg-navy-900/90"
-            >
-              <Plus className="h-4 w-4 mr-2" />
-              New Sub-Subject
-            </Button>
-          </div>
-
-          {subjects.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-gray-300 dark:border-gray-700 p-10 text-center">
-              <p className="text-gray-500 dark:text-gray-400 text-sm">
-                Create a subject first before adding sub-subjects.
-              </p>
-            </div>
-          ) : subSubjects.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-gray-300 dark:border-gray-700 p-10 text-center">
-              <p className="text-gray-500 dark:text-gray-400 text-sm">
-                No sub-subjects yet. Click &quot;New Sub-Subject&quot; to add the
-                first.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {subjects.map((parent) => {
-                const children = subSubjects.filter(
-                  (ss) => ss.parent_subject_id === parent.id
-                );
-                if (children.length === 0) return null;
-                return (
-                  <div
-                    key={parent.id}
-                    className="rounded-2xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-card p-3"
-                  >
-                    <div className="flex items-center gap-2 mb-2 px-1">
-                      <ChevronRight className="h-4 w-4 text-gray-400" />
-                      <h3 className="text-sm font-heading font-semibold text-navy-900 dark:text-white">
-                        {parent.name}
-                      </h3>
-                      <span className="text-xs text-gray-400">
-                        · {children.length}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
-                      {children.map((ss) => (
-                        <div
-                          key={ss.id}
-                          className="flex items-center justify-between gap-2 rounded-lg border border-gray-100 dark:border-gray-800 px-3 py-2"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2">
-                              <span className="text-sm font-medium truncate">
-                                {ss.name}
-                              </span>
-                              {!ss.is_active && (
-                                <Badge
-                                  variant="outline"
-                                  className="text-[10px]"
-                                >
-                                  Inactive
-                                </Badge>
-                              )}
-                            </div>
-                            <p className="text-[10px] text-gray-500 truncate">
-                              Scale:{" "}
-                              {ss.grade_scale_id
-                                ? scaleNameById.get(ss.grade_scale_id) ??
-                                  "(missing)"
-                                : defaultScale?.name ?? "no default set"}
-                            </p>
-                          </div>
-                          <div className="flex gap-1">
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              onClick={() => openEditSubSubject(ss)}
-                              aria-label="Edit sub-subject"
-                              className="h-7 w-7 text-blue-600 dark:text-blue-400"
-                            >
-                              <Pencil className="h-3.5 w-3.5" />
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              onClick={() => setDeleteSubSubjectTarget(ss)}
-                              aria-label="Delete sub-subject"
-                              className="h-7 w-7 text-red-600 dark:text-red-400"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </Button>
-                          </div>
+              {subjects.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-gray-300 dark:border-gray-700 p-10 text-center">
+                  <p className="text-gray-500 dark:text-gray-400 text-sm">
+                    No non-scholastic subjects yet. Create the first one to start
+                    organizing sub-skills.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                  {subjects.map((s) => (
+                    <Card
+                      key={s.id}
+                      className="bg-white dark:bg-card rounded-2xl"
+                    >
+                      <CardHeader className="pb-3">
+                        <div className="flex items-start justify-between gap-2">
+                          <CardTitle className="text-base font-heading flex items-center gap-2">
+                            {s.name}
+                            {!s.is_active && (
+                              <Badge variant="outline" className="text-[10px]">
+                                Inactive
+                              </Badge>
+                            )}
+                          </CardTitle>
                         </div>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })}
-              {subjects.every(
-                (p) =>
-                  subSubjects.filter((ss) => ss.parent_subject_id === p.id)
-                    .length === 0
-              ) && (
-                <div className="text-center text-sm text-gray-500 py-6">
-                  No sub-subjects yet under any subject.
+                        <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                          {s.sub_subject_count} sub-subject
+                          {s.sub_subject_count === 1 ? "" : "s"}
+                        </p>
+                      </CardHeader>
+                      <CardContent className="pt-0 flex gap-2">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => openEditSubject(s)}
+                          className="flex-1"
+                        >
+                          <Pencil className="h-3.5 w-3.5 mr-1.5" />
+                          Edit
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setActiveTab("sub_subjects");
+                            openCreateSubSubject(s.id);
+                          }}
+                        >
+                          <Plus className="h-3.5 w-3.5 mr-1" />
+                          Sub
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => setDeleteSubjectTarget(s)}
+                          className="text-red-600 dark:text-red-400 border-red-200 hover:bg-red-50 dark:border-red-900 dark:hover:bg-red-950/30"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </CardContent>
+                    </Card>
+                  ))}
                 </div>
               )}
-            </div>
-          )}
-        </TabsContent>
-      </Tabs>
+            </TabsContent>
+
+            <TabsContent value="sub_subjects" className="mt-4 space-y-3">
+              <div className="flex justify-end">
+                <Button
+                  onClick={() => openCreateSubSubject()}
+                  disabled={subjects.length === 0}
+                  className="bg-navy-900 text-white hover:bg-navy-900/90"
+                >
+                  <Plus className="h-4 w-4 mr-2" />
+                  New Sub-Subject
+                </Button>
+              </div>
+
+              {subjects.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-gray-300 dark:border-gray-700 p-10 text-center">
+                  <p className="text-gray-500 dark:text-gray-400 text-sm">
+                    Create a subject first before adding sub-subjects.
+                  </p>
+                </div>
+              ) : subSubjects.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-gray-300 dark:border-gray-700 p-10 text-center">
+                  <p className="text-gray-500 dark:text-gray-400 text-sm">
+                    No sub-subjects yet. Click &quot;New Sub-Subject&quot; to add the
+                    first.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {subjects.map((parent) => {
+                    const children = subSubjects.filter(
+                      (ss) => ss.parent_subject_id === parent.id
+                    );
+                    if (children.length === 0) return null;
+                    return (
+                      <div
+                        key={parent.id}
+                        className="rounded-2xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-card p-3"
+                      >
+                        <div className="flex items-center gap-2 mb-2 px-1">
+                          <ChevronRight className="h-4 w-4 text-gray-400" />
+                          <h3 className="text-sm font-heading font-semibold text-navy-900 dark:text-white">
+                            {parent.name}
+                          </h3>
+                          <span className="text-xs text-gray-400">
+                            · {children.length}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                          {children.map((ss) => (
+                            <div
+                              key={ss.id}
+                              className="flex items-center justify-between gap-2 rounded-lg border border-gray-100 dark:border-gray-800 px-3 py-2"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2">
+                                  <span className="text-sm font-medium truncate">
+                                    {ss.name}
+                                  </span>
+                                  {!ss.is_active && (
+                                    <Badge
+                                      variant="outline"
+                                      className="text-[10px]"
+                                    >
+                                      Inactive
+                                    </Badge>
+                                  )}
+                                </div>
+                                <p className="text-[10px] text-gray-500 truncate">
+                                  Scale:{" "}
+                                  {ss.grade_scale_id
+                                    ? scaleNameById.get(ss.grade_scale_id) ??
+                                      "(missing)"
+                                    : defaultScale?.name ?? "no default set"}
+                                </p>
+                              </div>
+                              <div className="flex gap-1">
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  onClick={() => openEditSubSubject(ss)}
+                                  aria-label="Edit sub-subject"
+                                  className="h-7 w-7 text-blue-600 dark:text-blue-400"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  onClick={() => setDeleteSubSubjectTarget(ss)}
+                                  aria-label="Delete sub-subject"
+                                  className="h-7 w-7 text-red-600 dark:text-red-400"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {subjects.every(
+                    (p) =>
+                      subSubjects.filter((ss) => ss.parent_subject_id === p.id)
+                        .length === 0
+                  ) && (
+                    <div className="text-center text-sm text-gray-500 py-6">
+                      No sub-subjects yet under any subject.
+                    </div>
+                  )}
+                </div>
+              )}
+            </TabsContent>
+          </Tabs>
+        )}
+      </SkeletonHandoff>
 
       {/* Subject dialog */}
       <Dialog open={subjectDialogOpen} onOpenChange={setSubjectDialogOpen}>
@@ -595,10 +594,10 @@ export default function NonScholasticMastersPage() {
               />
             </div>
             <label className="flex items-center gap-2 text-sm cursor-pointer">
-              <Checkbox
+              <Switch
                 checked={subjectForm.is_active}
                 onCheckedChange={(v) =>
-                  setSubjectForm({ ...subjectForm, is_active: Boolean(v) })
+                  setSubjectForm({ ...subjectForm, is_active: v })
                 }
               />
               Active
@@ -726,12 +725,12 @@ export default function NonScholasticMastersPage() {
               />
             </div>
             <label className="flex items-center gap-2 text-sm cursor-pointer">
-              <Checkbox
+              <Switch
                 checked={subSubjectForm.is_active}
                 onCheckedChange={(v) =>
                   setSubSubjectForm({
                     ...subSubjectForm,
-                    is_active: Boolean(v),
+                    is_active: v,
                   })
                 }
               />
@@ -834,12 +833,9 @@ export default function NonScholasticMastersPage() {
               >
                 Cancel
               </Button>
-              <Button
-                onClick={confirmDeleteSubject}
-                className="bg-red-600 text-white hover:bg-red-700"
-              >
+              <HoldButton onConfirm={confirmDeleteSubject}>
                 Delete
-              </Button>
+              </HoldButton>
             </DialogFooter>
           </DialogContent>
         </Dialog>
@@ -870,16 +866,34 @@ export default function NonScholasticMastersPage() {
               >
                 Cancel
               </Button>
-              <Button
-                onClick={confirmDeleteSubSubject}
-                className="bg-red-600 text-white hover:bg-red-700"
-              >
+              <HoldButton onConfirm={confirmDeleteSubSubject}>
                 Delete
-              </Button>
+              </HoldButton>
             </DialogFooter>
           </DialogContent>
         </Dialog>
       )}
+    </div>
+  );
+}
+
+function SubjectBones() {
+  return (
+    <div className="space-y-4">
+      <Bone className="h-9 w-56 rounded-lg" />
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+        {Array.from({ length: 3 }, (_, i) => (
+          <Card key={i} className="bg-white dark:bg-card rounded-2xl">
+            <CardHeader className="pb-3">
+              <Bone className="h-5 w-36" />
+              <Bone className="h-3 w-24" />
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <Bone className="h-9 rounded-lg sm:h-7" />
+            </CardContent>
+          </Card>
+        ))}
+      </div>
     </div>
   );
 }

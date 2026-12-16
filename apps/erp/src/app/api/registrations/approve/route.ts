@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
 import { createAdminClient } from "@nkps/shared/lib/supabase/admin";
 import { createClient } from "@nkps/shared/lib/supabase/server";
-import { sendEmail, buildWelcomeEmail } from "@nkps/shared/lib/email";
+import { sendSetPasswordEmail } from "@nkps/shared/lib/auth-links";
 import { generateSecurePassword } from "@nkps/shared/lib/password";
 import { storeTempPassword } from "@nkps/shared/lib/temp-credentials";
 import { rateLimit } from "@nkps/shared/lib/rate-limit";
+import { writeAuditLog } from "@nkps/shared/lib/audit-log";
 import {
   linkProfileToStudent,
   linkProfileToTeacher,
@@ -14,6 +15,44 @@ import {
 } from "@/lib/identity/link";
 import { pickFreeAdmissionNo } from "@/lib/admission-no";
 import { findStudentByAdmissionNo } from "@/lib/identity/student-lookup";
+
+// auth-js error codes (matched on `code`, as create-portal-user.ts does).
+// Only the known, actionable ones get their own message; anything else keeps
+// a generic one — never the raw auth error.
+function describeCreateUserFailure(
+  err: { code?: string; status?: number; message?: string },
+  email: string,
+  fullName: string
+): { message: string; code: string; status: number } {
+  if (err.code === "email_exists" || err.code === "user_already_exists") {
+    return {
+      code: "EMAIL_EXISTS",
+      status: 409,
+      message: `${email} already has a portal account, so a new one can't be created from this request — approving it again will fail the same way. Reject this request and ask ${fullName} to sign in with that email (Forgot password works if they don't know it). To connect that account to a student record, use "Link record" on its row in the Users list.`,
+    };
+  }
+  if (err.code === "email_address_invalid" || err.code === "validation_failed") {
+    return {
+      code: "EMAIL_INVALID",
+      status: 400,
+      message: `The email on this request (${email}) isn't a valid address, so no account can be made for it. Reject the request and ask ${fullName} to register again with a working email.`,
+    };
+  }
+  if (err.code === "over_request_rate_limit" || err.status === 429) {
+    return {
+      code: "AUTH_RATE_LIMITED",
+      status: 429,
+      message:
+        "The sign-in service is busy. Wait a minute and approve this request again — it is still pending.",
+    };
+  }
+  return {
+    code: "CREATE_USER_FAILED",
+    status: 500,
+    message:
+      "The account could not be created, so the request is still pending. Try again in a few minutes; if it keeps failing, reject it and ask the person to register again.",
+  };
+}
 
 export async function POST(request: Request) {
   try {
@@ -41,7 +80,7 @@ export async function POST(request: Request) {
     }
 
     // M4 — defense-in-depth (auth user creation + welcome email side effect).
-    const limit = rateLimit({
+    const limit = await rateLimit({
       name: "registrations-approve",
       key: user.id,
       max: 30,
@@ -112,7 +151,9 @@ export async function POST(request: Request) {
     }
     const registration = claimed;
 
-    // Generate a cryptographically secure temporary password
+    // A random password nobody is told. The registrant gets in through the
+    // one-time set-password link emailed below; this value only ever leaves
+    // the server as the fallback for a failed email (see the end of the route).
     const password = generateSecurePassword();
     const { full_name, email, phone, role } = registration;
 
@@ -133,9 +174,14 @@ export async function POST(request: Request) {
         .from("registration_requests")
         .update({ status: "pending", reviewed_by: null, reviewed_at: null })
         .eq("id", id);
+      // Say which failure it was. A bare "Failed to create user account"
+      // left the approver retrying a request that can never succeed: the
+      // usual cause is an email that already has a portal account, which no
+      // number of retries will change.
+      const failure = describeCreateUserFailure(createError, email, full_name);
       return NextResponse.json(
-        { error: "Failed to create user account" },
-        { status: 500 }
+        { error: failure.message, code: failure.code },
+        { status: failure.status }
       );
     }
 
@@ -248,29 +294,32 @@ export async function POST(request: Request) {
 
     // (status already flipped at the top atomically; nothing else to do here.)
 
-    // Send welcome email with credentials. Only fall back to returning the
-    // password to the admin UI if email delivery failed — otherwise credentials
-    // travel through the controlled email channel, not the API response.
-    let emailDelivered = false;
-    try {
-      const { getErpUrl } = await import("@nkps/shared/lib/cross-app");
-      const loginUrl = getErpUrl("/portal/login");
-      const html = buildWelcomeEmail({
-        fullName: full_name,
-        email,
-        password,
-        loginUrl,
+    // Email a one-time set-password link — never the password. Only if that
+    // fails does the password come back to the admin UI, as the explicit
+    // fallback for handing over in person (must_change_password makes it
+    // single-use); otherwise no credential leaves the server at all.
+    const delivery = await sendSetPasswordEmail(supabase, {
+      email,
+      fullName: full_name,
+      role,
+      kind: "new-account",
+    });
+    const emailDelivered = delivery.delivered;
+
+    await writeAuditLog(supabase, {
+      actorId: user.id,
+      actorRole: callerProfile.role,
+      action: "registration.approve",
+      targetTable: "registration_requests",
+      targetId: id,
+      details: {
         role,
-      });
-      await sendEmail(
-        email,
-        "Your NKPS Portal Account is Approved — Login Details Inside",
-        html
-      );
-      emailDelivered = true;
-    } catch (emailError) {
-      console.error("Failed to send welcome email:", emailError);
-    }
+        created_user_id: userId,
+        link_warning: linkWarning !== null,
+        email_delivered: emailDelivered,
+      },
+      request,
+    });
 
     return NextResponse.json({
       success: true,

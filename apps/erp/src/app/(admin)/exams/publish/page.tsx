@@ -1,21 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createClient } from "@nkps/shared/lib/supabase/client";
-import { useUrlState } from "@nkps/shared/lib/hooks/use-url-state";
 import {
   Card,
   CardContent,
   CardHeader,
   CardTitle,
 } from "@nkps/shared/components/ui/card";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@nkps/shared/components/ui/select";
 import {
   Table,
   TableBody,
@@ -31,20 +23,9 @@ import {
   type TableColumns,
 } from "@nkps/shared/components/ui/data-table";
 import { TableExportButton } from "@nkps/shared/components/ui/table-export-button";
-import { AcademicSessionPicker } from "@nkps/shared/components/AcademicSessionPicker";
-import { useAcademicSession } from "@nkps/shared/lib/hooks/use-academic-session";
-import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@nkps/shared/components/ui/dialog";
 import { Button } from "@nkps/shared/components/ui/button";
 import { Badge } from "@nkps/shared/components/ui/badge";
-import { Input } from "@nkps/shared/components/ui/input";
-import { Label } from "@nkps/shared/components/ui/label";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import {
   Loader2,
   Eye,
@@ -56,9 +37,20 @@ import {
   CalendarCheck,
 } from "lucide-react";
 import { toast } from "sonner";
+import {
+  ActionDialog,
+  type ActionRequest,
+} from "@/components/exams/ActionDialog";
+import {
+  ExamPageHeader,
+  ExamScopeBar,
+  PickFirst,
+} from "@/components/exams/ExamPageHeader";
+import { YEAR_ROSTER_STATUSES } from "@/lib/class-roster";
+import { useExamScope } from "@/components/exams/ExamScope";
 import { formatClassName } from "@nkps/shared/lib/utils";
 import { adminFetch, adminDelete } from "@nkps/shared/lib/admin-api";
-import type { Class, ExamType } from "@nkps/shared/types";
+import { Bone } from "@/components/exams/Bones";
 
 interface PublishStatus {
   total: number;
@@ -105,12 +97,12 @@ function formatWhen(iso: string): string {
 }
 
 export default function AdminPublishPage() {
-  const [classes, setClasses] = useState<Class[]>([]);
-  const [examTypes, setExamTypes] = useState<ExamType[]>([]);
-  // Filter state lives in the URL so back-navigation restores it (UX-1).
-  const [selectedClassId, setSelectedClassId] = useUrlState("class_id");
-  const [selectedExamTypeId, setSelectedExamTypeId] = useUrlState("exam_type_id");
-  const [loading, setLoading] = useState(true);
+  const {
+    classId: selectedClassId,
+    examTypeId: selectedExamTypeId,
+    selectedClass,
+    selectedExam,
+  } = useExamScope();
 
   const [publishStatus, setPublishStatus] = useState<PublishStatus | null>(null);
   const [rows, setRows] = useState<StudentMarksheetRow[]>([]);
@@ -123,62 +115,30 @@ export default function AdminPublishPage() {
     null
   );
   const [yearFinalBusy, setYearFinalBusy] = useState(false);
-  const [yearFinalDialog, setYearFinalDialog] = useState<{
-    open: boolean;
-    mode: "unpublish";
-  }>({ open: false, mode: "unpublish" });
-  const [yearFinalReason, setYearFinalReason] = useState("");
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
 
-  // Unpublish-reason dialog
-  const [unpublishDialog, setUnpublishDialog] = useState<{
-    open: boolean;
-    scope: "one" | "bulk";
-    studentIds: string[];
-  }>({ open: false, scope: "bulk", studentIds: [] });
-  const [unpublishReason, setUnpublishReason] = useState("");
+  // Whatever is being confirmed right now — every action here is seen by
+  // parents or becomes an official document, so each one names the class and
+  // exam it is about to touch.
+  const [request, setRequest] = useState<ActionRequest | null>(null);
+  const classLabel = selectedClass ? formatClassName(selectedClass) : "";
+  const target = `${classLabel} · ${selectedExam?.name ?? ""}`;
 
-const session = useAcademicSession();
-  const sessionId = session.sessionId;
-
-    useEffect(() => {
-    async function bootstrap() {
-      const supabase = createClient();
-      // Exam types belong to a session, so publishing follows the picker.
-      let yearQuery = supabase.from("academic_years").select("id");
-      yearQuery = sessionId
-        ? yearQuery.eq("id", sessionId)
-        : yearQuery.eq("is_current", true);
-      const { data: currentYear } = await yearQuery.maybeSingle();
-      if (currentYear?.id) {
-        const [{ data: cls }, { data: ets }] = await Promise.all([
-          supabase
-            .from("classes")
-            .select(
-              "id, name, section, academic_year_id, sort_order, streams:stream_id(name)"
-            )
-            .eq("academic_year_id", currentYear.id)
-            .order("sort_order", { ascending: true }),
-          supabase
-            .from("exam_types")
-            .select("*")
-            .eq("academic_year_id", currentYear.id)
-            .order("sort_order", { ascending: true }),
-        ]);
-        setClasses((cls ?? []) as unknown as Class[]);
-        setExamTypes((ets ?? []) as ExamType[]);
-      }
-      setLoading(false);
-    }
-    bootstrap();
-  }, [sessionId]);
-
+  const latestLoad = useRef(0);
+  // What the screen is on now. An action's refresh can fire after the class was
+  // changed, and must not fill this class's table with the last one's students.
+  const shownScope = useRef("");
   const fetchData = useCallback(async () => {
+    if (shownScope.current !== `${selectedClassId}|${selectedExamTypeId}`) {
+      return;
+    }
+    const load = ++latestLoad.current;
     if (!selectedClassId || !selectedExamTypeId) {
       setPublishStatus(null);
       setRows([]);
       setSelected(new Set());
+      setLoadingData(false);
       return;
     }
     setLoadingData(true);
@@ -191,27 +151,37 @@ const session = useAcademicSession();
         adminFetch(`/api/results/publish?${q}`),
         adminFetch(`/api/results/finalize-marksheet?${q}`),
       ]);
+      if (load !== latestLoad.current) return;
       if (statusRes.ok) {
         const data = await statusRes.json();
+        if (load !== latestLoad.current) return;
         setPublishStatus(data as PublishStatus);
       } else {
         setPublishStatus(null);
       }
       if (listRes.ok) {
         const data = await listRes.json();
+        if (load !== latestLoad.current) return;
         setRows((data.students ?? []) as StudentMarksheetRow[]);
       } else {
         setRows([]);
       }
       setSelected(new Set());
     } finally {
-      setLoadingData(false);
+      if (load === latestLoad.current) setLoadingData(false);
     }
   }, [selectedClassId, selectedExamTypeId]);
 
+  // A new class or exam starts from a blank slate: the last one's students
+  // must not sit there with live Finalize buttons while the next ones load.
+  // (A refresh after an action calls fetchData directly and keeps them.)
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setRows([]);
+    setPublishStatus(null);
+    shownScope.current = `${selectedClassId}|${selectedExamTypeId}`;
     fetchData();
-  }, [fetchData]);
+  }, [fetchData, selectedClassId, selectedExamTypeId]);
 
   async function togglePublishPost(next: boolean) {
     if (!selectedClassId || !selectedExamTypeId) return;
@@ -223,7 +193,7 @@ const session = useAcademicSession();
       } = await supabase.auth.getSession();
       if (!session) {
         toast.error("Not authenticated");
-        return;
+        return false;
       }
       const res = await fetch("/api/results/publish", {
         method: "POST",
@@ -240,7 +210,7 @@ const session = useAcademicSession();
       const data = await res.json();
       if (!res.ok) {
         toast.error(data.error ?? "Failed to update publish state");
-        return;
+        return false;
       }
       toast.success(
         `${next ? "Published" : "Unpublished"} ${data.affected} result rows` +
@@ -251,6 +221,7 @@ const session = useAcademicSession();
       fetchData();
     } catch {
       toast.error("Network error");
+      return false;
     } finally {
       setBusy(false);
     }
@@ -269,7 +240,7 @@ const session = useAcademicSession();
       } = await supabase.auth.getSession();
       if (!session) {
         toast.error("Not authenticated");
-        return;
+        return false;
       }
       const res = await fetch("/api/results/finalize-marksheet", {
         method: "POST",
@@ -287,25 +258,24 @@ const session = useAcademicSession();
       const data = await res.json();
       if (!res.ok) {
         // The route returns 400 + prior_active_count when a reason is needed.
-        // Prompt for it and retry once so the admin gets a one-step flow.
+        // Ask for it and retry, so the admin gets a one-step flow.
         if (
           res.status === 400 &&
           typeof data?.prior_active_count === "number" &&
           data.prior_active_count > 0 &&
           !refinalizeReason
         ) {
-          const reason = window.prompt(
-            `${data.prior_active_count} marksheet(s) are already finalized. Why are you re-finalizing? (e.g. "Marks corrected for English")`
-          );
-          if (reason && reason.trim()) {
-            await finalize(studentIds, reason.trim());
-            return;
-          }
-          toast.error("Re-finalize cancelled — reason required");
+          setRequest({
+            title: "Finalize again?",
+            description: `${data.prior_active_count} marksheet(s) for ${target} are already finalized. Finalizing again replaces them with a new version. The reason is kept with the old one.`,
+            confirmLabel: "Finalize again",
+            reasonPlaceholder: "e.g. Marks corrected for English",
+            run: (reason) => finalize(studentIds, reason),
+          });
           return;
         }
         toast.error(data.error ?? "Finalize failed");
-        return;
+        return false;
       }
       const msg = `Finalized ${data.finalized}` +
         (data.refinalized > 0 ? ` (${data.refinalized} re-finalized)` : "") +
@@ -315,46 +285,90 @@ const session = useAcademicSession();
       fetchData();
     } catch {
       toast.error("Network error");
+      return false;
     } finally {
       setBusy(false);
     }
   }
 
-  function openUnpublishDialog(scope: "one" | "bulk", studentIds: string[]) {
-    setUnpublishReason("");
-    setUnpublishDialog({ open: true, scope, studentIds });
+  function askPublish(next: boolean) {
+    setRequest(
+      next
+        ? {
+            title: `Publish results for ${target}?`,
+            description:
+              "Students and parents of this class will see these marks in their portal straight away. You can unpublish again at any time.",
+            confirmLabel: "Publish",
+            run: () => togglePublishPost(true),
+          }
+        : {
+            title: `Hide results for ${target}?`,
+            description:
+              "Students and parents will stop seeing these marks until you publish again. Nothing is deleted.",
+            confirmLabel: "Unpublish",
+            destructive: true,
+            run: () => togglePublishPost(false),
+          }
+    );
   }
 
-  async function confirmUnpublish() {
-    if (!selectedClassId || !selectedExamTypeId) return;
-    const reason = unpublishReason.trim();
-    if (!reason) {
-      toast.error("Reason is required");
+  /** No ids means the whole class. */
+  function askFinalize(studentIds?: string[]) {
+    const scope = studentIds
+      ? rows.filter((r) => studentIds.includes(r.student_id))
+      : rows;
+    const already = scope.filter((r) => r.active_version).length;
+    // One student, first time: nothing to warn about.
+    if (studentIds?.length === 1 && already === 0) {
+      void finalize(studentIds);
       return;
     }
+    setRequest({
+      title: `Finalize ${scope.length} marksheet${scope.length === 1 ? "" : "s"} for ${target}?`,
+      description:
+        "This freezes the official marksheet. Marks edited later won't change it." +
+        (already > 0
+          ? ` ${already} already finalized will be replaced by a new version, so a reason is needed.`
+          : ""),
+      confirmLabel: "Finalize",
+      ...(already > 0
+        ? { reasonPlaceholder: "e.g. Marks corrected for English" }
+        : {}),
+      run: (reason) => finalize(studentIds, reason || undefined),
+    });
+  }
+
+  function askUnpublishMarksheets(studentIds: string[]) {
+    setRequest({
+      title: `Unpublish ${studentIds.length} marksheet${studentIds.length === 1 ? "" : "s"}?`,
+      description: `The finalized marksheet for ${target} is withdrawn, and downloads go back to showing live marks. The reason is kept on record.`,
+      confirmLabel: "Unpublish",
+      destructive: true,
+      reasonPlaceholder: "e.g. Correction needed for Maths marks",
+      run: (reason) => unpublishMarksheets(studentIds, reason),
+    });
+  }
+
+  async function unpublishMarksheets(studentIds: string[], reason: string) {
+    if (!selectedClassId || !selectedExamTypeId) return;
     setBusy(true);
     try {
-      const res = await adminDelete(
-        "/api/results/finalize-marksheet",
-        {
-          class_id: selectedClassId,
-          exam_type_id: selectedExamTypeId,
-          unpublish_reason: reason,
-          ...(unpublishDialog.studentIds.length > 0
-            ? { student_ids: unpublishDialog.studentIds }
-            : {}),
-        }
-      );
+      const res = await adminDelete("/api/results/finalize-marksheet", {
+        class_id: selectedClassId,
+        exam_type_id: selectedExamTypeId,
+        unpublish_reason: reason,
+        student_ids: studentIds,
+      });
       const data = await res.json();
       if (!res.ok) {
         toast.error(data.error ?? "Unpublish failed");
-        return;
+        return false;
       }
       toast.success(`Unpublished ${data.affected} marksheets`);
-      setUnpublishDialog({ open: false, scope: "bulk", studentIds: [] });
       fetchData();
     } catch {
       toast.error("Network error");
+      return false;
     } finally {
       setBusy(false);
     }
@@ -362,16 +376,17 @@ const session = useAcademicSession();
 
   // Resolve the class's academic_year_id from the loaded list. We rely on
   // it for the year-final flow; the per-exam flow uses exam_type_id only.
-  const selectedClassYearId = useMemo(() => {
-    const cls = classes.find((c) => c.id === selectedClassId);
-    return cls?.academic_year_id ?? "";
-  }, [classes, selectedClassId]);
+  const selectedClassYearId = selectedClass?.academic_year_id ?? "";
 
   // Refresh year-final status whenever the class changes. Counts active
   // enrollments + the live `marksheet_publications` rows of kind='year_final'
   // for that (class, year). No dedicated list endpoint today — direct query
   // is fine for an aggregate.
+  const latestYearFinalLoad = useRef(0);
+  const shownClass = useRef("");
   const fetchYearFinalStatus = useCallback(async () => {
+    if (shownClass.current !== selectedClassId) return;
+    const load = ++latestYearFinalLoad.current;
     if (!selectedClassId || !selectedClassYearId) {
       setYearFinalStatus(null);
       return;
@@ -383,7 +398,7 @@ const session = useAcademicSession();
         .select("id", { count: "exact", head: true })
         .eq("class_id", selectedClassId)
         .eq("academic_year_id", selectedClassYearId)
-        .eq("status", "active"),
+        .in("status", YEAR_ROSTER_STATUSES),
       supabase
         .from("marksheet_publications")
         .select("id", { count: "exact", head: true })
@@ -392,6 +407,7 @@ const session = useAcademicSession();
         .eq("kind", "year_final")
         .is("unpublished_at", null),
     ]);
+    if (load !== latestYearFinalLoad.current) return;
     setYearFinalStatus({
       enrolled: enrolled ?? 0,
       finalized_active: finalizedActive ?? 0,
@@ -399,8 +415,9 @@ const session = useAcademicSession();
   }, [selectedClassId, selectedClassYearId]);
 
   useEffect(() => {
+    shownClass.current = selectedClassId;
     fetchYearFinalStatus();
-  }, [fetchYearFinalStatus]);
+  }, [fetchYearFinalStatus, selectedClassId]);
 
   async function finalizeYearFinal(reason?: string) {
     if (!selectedClassId || !selectedClassYearId) return;
@@ -412,7 +429,7 @@ const session = useAcademicSession();
       } = await supabase.auth.getSession();
       if (!session) {
         toast.error("Not authenticated");
-        return;
+        return false;
       }
       const res = await fetch("/api/results/finalize-year-final", {
         method: "POST",
@@ -434,18 +451,17 @@ const session = useAcademicSession();
           data.prior_active_count > 0 &&
           !reason
         ) {
-          const promptReason = window.prompt(
-            `${data.prior_active_count} year-final marksheet(s) are already finalized for this class. Why are you re-finalizing?`
-          );
-          if (promptReason && promptReason.trim()) {
-            await finalizeYearFinal(promptReason.trim());
-            return;
-          }
-          toast.error("Re-finalize cancelled — reason required");
+          setRequest({
+            title: "Finalize the year again?",
+            description: `${data.prior_active_count} year-final marksheet(s) for ${classLabel} are already finalized. Finalizing again replaces them with a new version.`,
+            confirmLabel: "Finalize again",
+            reasonPlaceholder: "e.g. Marks corrected after re-checking",
+            run: (again) => finalizeYearFinal(again),
+          });
           return;
         }
         toast.error(data.error ?? "Year-final finalize failed");
-        return;
+        return false;
       }
       const msg =
         `Year-final: ${data.finalized}` +
@@ -456,23 +472,43 @@ const session = useAcademicSession();
       fetchYearFinalStatus();
     } catch {
       toast.error("Network error");
+      return false;
     } finally {
       setYearFinalBusy(false);
     }
   }
 
-  function openYearFinalUnpublishDialog() {
-    setYearFinalReason("");
-    setYearFinalDialog({ open: true, mode: "unpublish" });
+  function askFinalizeYear() {
+    const already = yearFinalStatus?.finalized_active ?? 0;
+    setRequest({
+      title: `Finalize the year for ${classLabel}?`,
+      description:
+        "This freezes the end-of-year marksheet (rank, division, final percentage) for the whole class. Do it once promotion is decided." +
+        (already > 0
+          ? ` ${already} already finalized will be replaced by a new version, so a reason is needed.`
+          : ""),
+      confirmLabel: "Finalize year",
+      ...(already > 0
+        ? { reasonPlaceholder: "e.g. Marks corrected after re-checking" }
+        : {}),
+      run: (reason) => finalizeYearFinal(reason || undefined),
+    });
   }
 
-  async function confirmYearFinalUnpublish() {
+  function askUnpublishYear() {
+    setRequest({
+      title: `Unpublish the year-final marksheets for ${classLabel}?`,
+      description:
+        "Every year-final marksheet of this class is withdrawn, and downloads go back to showing live marks. The reason is kept on record.",
+      confirmLabel: "Unpublish all",
+      destructive: true,
+      reasonPlaceholder: "e.g. Promotion decisions changed for 3 students",
+      run: (reason) => unpublishYearFinal(reason),
+    });
+  }
+
+  async function unpublishYearFinal(reason: string) {
     if (!selectedClassId || !selectedClassYearId) return;
-    const reason = yearFinalReason.trim();
-    if (!reason) {
-      toast.error("Reason is required");
-      return;
-    }
     setYearFinalBusy(true);
     try {
       const res = await adminDelete("/api/results/finalize-year-final", {
@@ -483,13 +519,13 @@ const session = useAcademicSession();
       const data = await res.json();
       if (!res.ok) {
         toast.error(data.error ?? "Year-final unpublish failed");
-        return;
+        return false;
       }
       toast.success(`Unpublished ${data.affected} year-final marksheet(s)`);
-      setYearFinalDialog({ open: false, mode: "unpublish" });
       fetchYearFinalStatus();
     } catch {
       toast.error("Network error");
+      return false;
     } finally {
       setYearFinalBusy(false);
     }
@@ -563,84 +599,20 @@ const session = useAcademicSession();
     [rows, selected]
   );
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-6 w-6 animate-spin" />
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="font-heading text-2xl font-bold text-navy-900 dark:text-white">
-            Publish &amp; Finalize
-          </h1>
-          <p className="text-gray-500 dark:text-gray-400 mt-1">
-            Two-stage publish: flip online visibility first, then snapshot the
-            official marksheet PDF.
-          </p>
-        </div>
-        <AcademicSessionPicker state={session} />
-      </div>
+      <ExamPageHeader
+        title="Publish & Finalize"
+        description="First let parents see the marks online. When nothing more will change, freeze the official marksheets."
+      />
+      <ExamScopeBar />
 
-      <Card className="bg-white dark:bg-card rounded-2xl">
-        <CardContent className="pt-6">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div className="space-y-2">
-              <label className="text-sm font-medium text-navy-900 dark:text-white">
-                Class
-              </label>
-              <Select
-                value={selectedClassId}
-                items={classes.map((cls) => ({
-                  value: cls.id,
-                  label: formatClassName(cls),
-                }))}
-                onValueChange={(v) => v && setSelectedClassId(v)}
-              >
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder="Select class" />
-                </SelectTrigger>
-                <SelectContent>
-                  {classes.map((cls) => (
-                    <SelectItem
-                      key={cls.id}
-                      value={cls.id}
-                      label={formatClassName(cls)}
-                    >
-                      {formatClassName(cls)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="space-y-2">
-              <label className="text-sm font-medium text-navy-900 dark:text-white">
-                Exam Type
-              </label>
-              <Select
-                value={selectedExamTypeId}
-                items={examTypes.map((et) => ({ value: et.id, label: et.name }))}
-                onValueChange={(v) => v && setSelectedExamTypeId(v)}
-              >
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder="Select exam" />
-                </SelectTrigger>
-                <SelectContent>
-                  {examTypes.map((et) => (
-                    <SelectItem key={et.id} value={et.id} label={et.name}>
-                      {et.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
+      {!(selectedClassId && selectedExamTypeId) && (
+        <PickFirst>
+          Pick a class and an exam to publish its results. The year-final
+          marksheet needs only a class.
+        </PickFirst>
+      )}
 
       {selectedClassId && selectedExamTypeId && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -649,82 +621,84 @@ const session = useAcademicSession();
             <CardHeader>
               <CardTitle className="text-navy-900 dark:text-white flex items-center gap-2">
                 <Eye className="h-4 w-4" />
-                Stage 1 · Online Publish
+                1 · Show to parents online
               </CardTitle>
               <p className="text-xs text-gray-500 dark:text-gray-400">
-                Toggle visibility of marks and co-scholastic grades for students
-                and parents. Both stay editable — re-publish after edits
-                doesn&apos;t create a new version.
+                Marks and co-scholastic grades appear in the student and parent
+                portals. Marks can still be corrected afterwards.
               </p>
             </CardHeader>
             <CardContent className="space-y-4">
-              {loadingData || !publishStatus || !stage1 ? (
-                <div className="flex items-center justify-center py-8">
-                  <Loader2 className="h-5 w-5 animate-spin" />
-                </div>
-              ) : stage1.total === 0 ? (
-                <p className="text-sm text-gray-400 dark:text-gray-500 py-4 text-center">
-                  No results recorded for this class + exam yet.
-                </p>
-              ) : (
-                <>
-                  <div className="rounded-lg border border-gray-200 dark:border-border p-3 space-y-1.5">
-                    <div className="flex items-center justify-between text-sm">
-                      <span className="text-gray-500 dark:text-gray-400">
-                        Result rows
-                      </span>
-                      <span className="font-medium text-navy-900 dark:text-white">
-                        {publishStatus.total}
-                      </span>
+              <SkeletonHandoff
+                loading={loadingData || !publishStatus || !stage1}
+                skeleton={<StageBones tiles={1} />}
+              >
+                {() =>
+                  !publishStatus || !stage1 ? null : stage1.total === 0 ? (
+                    <p className="text-sm text-gray-400 dark:text-gray-500 py-4 text-center">
+                      No results recorded for this class + exam yet.
+                    </p>
+                  ) : (
+                    <div className="space-y-4">
+                      <div className="rounded-lg border border-gray-200 dark:border-border p-3 space-y-1.5">
+                        <div className="flex items-center justify-between text-sm">
+                          <span className="text-gray-500 dark:text-gray-400">
+                            Result rows
+                          </span>
+                          <span className="font-medium text-navy-900 dark:text-white">
+                            {publishStatus.total}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-sm">
+                          <span className="text-gray-500 dark:text-gray-400">
+                            Co-scholastic rows
+                          </span>
+                          <span className="font-medium text-navy-900 dark:text-white">
+                            {publishStatus.non_scholastic_total}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-sm">
+                          <span className="text-gray-500 dark:text-gray-400">
+                            Published
+                          </span>
+                          <Badge
+                            variant="outline"
+                            className={
+                              stage1.published === stage1.total &&
+                              stage1.published > 0
+                                ? "bg-green-50 dark:bg-green-950/30 text-green-700 dark:text-green-400 border-green-200 dark:border-green-800"
+                                : "text-gray-500 dark:text-gray-400"
+                            }
+                          >
+                            {stage1.published} / {stage1.total}
+                          </Badge>
+                        </div>
+                      </div>
+                      <div className="flex gap-2">
+                        <Button
+                          onClick={() => askPublish(true)}
+                          disabled={busy || stage1.published === stage1.total}
+                          className="flex-1 bg-navy-900 text-white hover:bg-navy-900/90"
+                          size="sm"
+                        >
+                          <Eye className="h-4 w-4 mr-2" />
+                          Publish all
+                        </Button>
+                        <Button
+                          onClick={() => askPublish(false)}
+                          disabled={busy || stage1.published === 0}
+                          variant="outline"
+                          className="flex-1"
+                          size="sm"
+                        >
+                          <EyeOff className="h-4 w-4 mr-2" />
+                          Unpublish all
+                        </Button>
+                      </div>
                     </div>
-                    <div className="flex items-center justify-between text-sm">
-                      <span className="text-gray-500 dark:text-gray-400">
-                        Co-scholastic rows
-                      </span>
-                      <span className="font-medium text-navy-900 dark:text-white">
-                        {publishStatus.non_scholastic_total}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between text-sm">
-                      <span className="text-gray-500 dark:text-gray-400">
-                        Published
-                      </span>
-                      <Badge
-                        variant="outline"
-                        className={
-                          stage1.published === stage1.total &&
-                          stage1.published > 0
-                            ? "bg-green-50 dark:bg-green-950/30 text-green-700 dark:text-green-400 border-green-200 dark:border-green-800"
-                            : "text-gray-500 dark:text-gray-400"
-                        }
-                      >
-                        {stage1.published} / {stage1.total}
-                      </Badge>
-                    </div>
-                  </div>
-                  <div className="flex gap-2">
-                    <Button
-                      onClick={() => togglePublishPost(true)}
-                      disabled={busy || stage1.published === stage1.total}
-                      className="flex-1 bg-navy-900 text-white hover:bg-navy-900/90"
-                      size="sm"
-                    >
-                      <Eye className="h-4 w-4 mr-2" />
-                      Publish all
-                    </Button>
-                    <Button
-                      onClick={() => togglePublishPost(false)}
-                      disabled={busy || stage1.published === 0}
-                      variant="outline"
-                      className="flex-1"
-                      size="sm"
-                    >
-                      <EyeOff className="h-4 w-4 mr-2" />
-                      Unpublish all
-                    </Button>
-                  </div>
-                </>
-              )}
+                  )
+                }
+              </SkeletonHandoff>
             </CardContent>
           </Card>
 
@@ -733,168 +707,85 @@ const session = useAcademicSession();
             <CardHeader>
               <CardTitle className="text-navy-900 dark:text-white flex items-center gap-2">
                 <Lock className="h-4 w-4" />
-                Stage 2 · Finalize Marksheet
+                2 · Freeze the official marksheets
               </CardTitle>
               <p className="text-xs text-gray-500 dark:text-gray-400">
-                Snapshot the official PDF per student. Subsequent mark edits
-                do NOT change finalized marksheets. Re-finalize auto-bumps
-                the version.
+                Saves each student&apos;s marksheet as it stands now. Later mark
+                edits don&apos;t change it; finalizing again makes a new version.
               </p>
             </CardHeader>
             <CardContent className="space-y-3">
-              {loadingData ? (
-                <div className="flex items-center justify-center py-8">
-                  <Loader2 className="h-5 w-5 animate-spin" />
-                </div>
-              ) : rows.length === 0 ? (
-                <p className="text-sm text-gray-400 dark:text-gray-500 py-4 text-center">
-                  No active enrollments for this class.
-                </p>
-              ) : (
-                <>
-                  <div className="grid grid-cols-3 gap-2 text-xs"> {/* mobile-layout-ok: counter tiles, a label and a number */}
-                    <div className="rounded-lg border border-gray-200 dark:border-border p-2 text-center">
-                      <div className="text-gray-500 dark:text-gray-400">Students</div>
-                      <div className="font-semibold text-navy-900 dark:text-white">
-                        {summary.total}
+              <SkeletonHandoff
+                loading={loadingData}
+                skeleton={<StageBones tiles={3} />}
+              >
+                {() =>
+                  rows.length === 0 ? (
+                    <p className="text-sm text-gray-400 dark:text-gray-500 py-4 text-center">
+                      No active enrollments for this class.
+                    </p>
+                  ) : (
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-3 gap-2 text-xs"> {/* mobile-layout-ok: counter tiles, a label and a number */}
+                        <div className="rounded-lg border border-gray-200 dark:border-border p-2 text-center">
+                          <div className="text-gray-500 dark:text-gray-400">Students</div>
+                          <div className="font-semibold text-navy-900 dark:text-white">
+                            {summary.total}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-green-200 dark:border-green-800 bg-green-50 dark:bg-green-950/20 p-2 text-center">
+                          <div className="text-gray-500 dark:text-gray-400">Finalized</div>
+                          <div className="font-semibold text-green-700 dark:text-green-400">
+                            {summary.finalized}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-gray-200 dark:border-border p-2 text-center">
+                          <div className="text-gray-500 dark:text-gray-400">Pending</div>
+                          <div className="font-semibold text-navy-900 dark:text-white">
+                            {summary.pending}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex gap-2 flex-wrap">
+                        <Button
+                          onClick={() => askFinalize()}
+                          disabled={busy}
+                          className="bg-navy-900 text-white hover:bg-navy-900/90"
+                          size="sm"
+                        >
+                          <Lock className="h-4 w-4 mr-2" />
+                          Finalize all
+                        </Button>
+                        {selected.size > 0 && (
+                          <Button
+                            onClick={() => askFinalize(Array.from(selected))}
+                            disabled={busy}
+                            variant="outline"
+                            size="sm"
+                          >
+                            <Users className="h-4 w-4 mr-2" />
+                            Finalize selected ({selected.size})
+                          </Button>
+                        )}
+                        {activeSelectedIds.length > 0 && (
+                          <Button
+                            onClick={() => askUnpublishMarksheets(activeSelectedIds)}
+                            disabled={busy}
+                            variant="outline"
+                            size="sm"
+                          >
+                            <LockOpen className="h-4 w-4 mr-2" />
+                            Unpublish selected ({activeSelectedIds.length})
+                          </Button>
+                        )}
                       </div>
                     </div>
-                    <div className="rounded-lg border border-green-200 dark:border-green-800 bg-green-50 dark:bg-green-950/20 p-2 text-center">
-                      <div className="text-gray-500 dark:text-gray-400">Finalized</div>
-                      <div className="font-semibold text-green-700 dark:text-green-400">
-                        {summary.finalized}
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-gray-200 dark:border-border p-2 text-center">
-                      <div className="text-gray-500 dark:text-gray-400">Pending</div>
-                      <div className="font-semibold text-navy-900 dark:text-white">
-                        {summary.pending}
-                      </div>
-                    </div>
-                  </div>
-                  <div className="flex gap-2 flex-wrap">
-                    <Button
-                      onClick={() => finalize()}
-                      disabled={busy}
-                      className="bg-navy-900 text-white hover:bg-navy-900/90"
-                      size="sm"
-                    >
-                      <Lock className="h-4 w-4 mr-2" />
-                      Finalize all
-                    </Button>
-                    {selected.size > 0 && (
-                      <Button
-                        onClick={() => finalize(Array.from(selected))}
-                        disabled={busy}
-                        variant="outline"
-                        size="sm"
-                      >
-                        <Users className="h-4 w-4 mr-2" />
-                        Finalize selected ({selected.size})
-                      </Button>
-                    )}
-                    {activeSelectedIds.length > 0 && (
-                      <Button
-                        onClick={() =>
-                          openUnpublishDialog("bulk", activeSelectedIds)
-                        }
-                        disabled={busy}
-                        variant="outline"
-                        size="sm"
-                      >
-                        <LockOpen className="h-4 w-4 mr-2" />
-                        Unpublish selected ({activeSelectedIds.length})
-                      </Button>
-                    )}
-                  </div>
-                </>
-              )}
+                  )
+                }
+              </SkeletonHandoff>
             </CardContent>
           </Card>
         </div>
-      )}
-
-      {/* ── Year-final marksheet (H16-A) ────────────────────────────
-          Independent of the exam-type selector — uses the class's
-          academic_year_id. Snapshot version V2 captures the year-end
-          aggregate so subsequent mark edits don't mutate the published
-          year-final report cards. */}
-      {selectedClassId && (
-        <Card className="bg-white dark:bg-card rounded-2xl">
-          <CardHeader>
-            <CardTitle className="text-navy-900 dark:text-white flex items-center gap-2">
-              <CalendarCheck className="h-4 w-4" />
-              Year-Final Marksheet
-            </CardTitle>
-            <p className="text-xs text-gray-500 dark:text-gray-400">
-              Snapshot the end-of-year aggregate (rank, division, final
-              percentage) for the whole class. Use this once promotion is
-              decided. Re-finalize requires a reason.
-            </p>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            {yearFinalStatus === null ? (
-              <div className="flex items-center justify-center py-6">
-                <Loader2 className="h-5 w-5 animate-spin" />
-              </div>
-            ) : (
-              <>
-                <div className="grid grid-cols-2 gap-2 text-xs"> {/* mobile-layout-ok: counter tiles, a label and a number */}
-                  <div className="rounded-lg border border-gray-200 dark:border-border p-2 text-center">
-                    <div className="text-gray-500 dark:text-gray-400">
-                      Active enrollments
-                    </div>
-                    <div className="font-semibold text-navy-900 dark:text-white">
-                      {yearFinalStatus.enrolled}
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-green-200 dark:border-green-800 bg-green-50 dark:bg-green-950/20 p-2 text-center">
-                    <div className="text-gray-500 dark:text-gray-400">
-                      Year-final finalized
-                    </div>
-                    <div className="font-semibold text-green-700 dark:text-green-400">
-                      {yearFinalStatus.finalized_active}
-                    </div>
-                  </div>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    onClick={() => finalizeYearFinal()}
-                    disabled={
-                      yearFinalBusy || yearFinalStatus.enrolled === 0
-                    }
-                    className="bg-navy-900 text-white hover:bg-navy-900/90"
-                    size="sm"
-                  >
-                    {yearFinalBusy && (
-                      <Loader2 className="h-4 w-4 animate-spin mr-2" />
-                    )}
-                    <Lock className="h-4 w-4 mr-2" />
-                    {yearFinalStatus.finalized_active > 0
-                      ? "Re-finalize all"
-                      : "Finalize all"}
-                  </Button>
-                  {yearFinalStatus.finalized_active > 0 && (
-                    <Button
-                      onClick={openYearFinalUnpublishDialog}
-                      disabled={yearFinalBusy}
-                      variant="outline"
-                      size="sm"
-                    >
-                      <LockOpen className="h-4 w-4 mr-2" />
-                      Unpublish all year-final
-                    </Button>
-                  )}
-                </div>
-                {yearFinalStatus.enrolled === 0 && (
-                  <p className="text-xs text-gray-400 dark:text-gray-500">
-                    No active enrollments to finalize.
-                  </p>
-                )}
-              </>
-            )}
-          </CardContent>
-        </Card>
       )}
 
       {selectedClassId && selectedExamTypeId && rows.length > 0 && (
@@ -1010,7 +901,7 @@ const session = useAcademicSession();
                               type="button"
                               variant="outline"
                               size="sm"
-                              onClick={() => finalize([r.student_id])}
+                              onClick={() => askFinalize([r.student_id])}
                               disabled={busy}
                             >
                               {active ? "Re-finalize" : "Finalize"}
@@ -1021,7 +912,7 @@ const session = useAcademicSession();
                                 variant="ghost"
                                 size="sm"
                                 onClick={() =>
-                                  openUnpublishDialog("one", [r.student_id])
+                                  askUnpublishMarksheets([r.student_id])
                                 }
                                 disabled={busy}
                               >
@@ -1041,90 +932,109 @@ const session = useAcademicSession();
         </Card>
       )}
 
-      <Dialog
-        open={yearFinalDialog.open}
-        onOpenChange={(o) =>
-          setYearFinalDialog((prev) => ({ ...prev, open: o }))
-        }
-      >
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>Unpublish all year-final marksheets?</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-3">
-            <p className="text-sm text-gray-500 dark:text-gray-400">
-              This unpublishes every active year-final marksheet for the
-              selected class. Future PDF downloads fall back to live data.
-              A reason is required for audit.
+      {/* ── Year-final marksheet (H16-A) ────────────────────────────
+          Independent of the exam-type selector — uses the class's
+          academic_year_id. Snapshot version V2 captures the year-end
+          aggregate so subsequent mark edits don't mutate the published
+          year-final report cards. */}
+      {selectedClassId && (
+        <Card className="bg-white dark:bg-card rounded-2xl">
+          <CardHeader>
+            <CardTitle className="text-navy-900 dark:text-white flex items-center gap-2">
+              <CalendarCheck className="h-4 w-4" />
+              Year-Final Marksheet
+            </CardTitle>
+            <p className="text-xs text-gray-500 dark:text-gray-400">
+              Once a year, after promotion is decided: freezes rank, division
+              and final percentage for the whole class.
             </p>
-            <div className="space-y-2">
-              <Label>Reason</Label>
-              <Input
-                value={yearFinalReason}
-                onChange={(e) => setYearFinalReason(e.target.value)}
-                placeholder="e.g. Promotion decisions changed for 3 students"
-              />
-            </div>
-          </div>
-          <DialogFooter>
-            <DialogClose render={<Button variant="outline" />}>
-              Cancel
-            </DialogClose>
-            <Button
-              onClick={confirmYearFinalUnpublish}
-              disabled={yearFinalBusy || !yearFinalReason.trim()}
-              className="bg-red-600 text-white hover:bg-red-700"
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <SkeletonHandoff
+              loading={yearFinalStatus === null}
+              skeleton={<StageBones tiles={2} />}
             >
-              {yearFinalBusy && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
-              Unpublish all
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+              {() =>
+                yearFinalStatus && (
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-2 gap-2 text-xs"> {/* mobile-layout-ok: counter tiles, a label and a number */}
+                      <div className="rounded-lg border border-gray-200 dark:border-border p-2 text-center">
+                        <div className="text-gray-500 dark:text-gray-400">
+                          Active enrollments
+                        </div>
+                        <div className="font-semibold text-navy-900 dark:text-white">
+                          {yearFinalStatus.enrolled}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-green-200 dark:border-green-800 bg-green-50 dark:bg-green-950/20 p-2 text-center">
+                        <div className="text-gray-500 dark:text-gray-400">
+                          Year-final finalized
+                        </div>
+                        <div className="font-semibold text-green-700 dark:text-green-400">
+                          {yearFinalStatus.finalized_active}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        onClick={askFinalizeYear}
+                        disabled={
+                          yearFinalBusy || yearFinalStatus.enrolled === 0
+                        }
+                        className="bg-navy-900 text-white hover:bg-navy-900/90"
+                        size="sm"
+                      >
+                        {yearFinalBusy && (
+                          <Loader2 className="h-4 w-4 animate-spin mr-2" />
+                        )}
+                        <Lock className="h-4 w-4 mr-2" />
+                        {yearFinalStatus.finalized_active > 0
+                          ? "Re-finalize all"
+                          : "Finalize all"}
+                      </Button>
+                      {yearFinalStatus.finalized_active > 0 && (
+                        <Button
+                          onClick={askUnpublishYear}
+                          disabled={yearFinalBusy}
+                          variant="outline"
+                          size="sm"
+                        >
+                          <LockOpen className="h-4 w-4 mr-2" />
+                          Unpublish all year-final
+                        </Button>
+                      )}
+                    </div>
+                    {yearFinalStatus.enrolled === 0 && (
+                      <p className="text-xs text-gray-400 dark:text-gray-500">
+                        No active enrollments to finalize.
+                      </p>
+                    )}
+                  </div>
+                )
+              }
+            </SkeletonHandoff>
+          </CardContent>
+        </Card>
+      )}
 
-      <Dialog
-        open={unpublishDialog.open}
-        onOpenChange={(o) =>
-          setUnpublishDialog((prev) => ({ ...prev, open: o }))
-        }
-      >
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>Unpublish marksheet?</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-3">
-            <p className="text-sm text-gray-500 dark:text-gray-400">
-              Unpublishing hides the finalized marksheet; future PDF downloads
-              will fall back to live data. A reason is required for audit.
-            </p>
-            <div className="space-y-2">
-              <Label>Reason</Label>
-              <Input
-                value={unpublishReason}
-                onChange={(e) => setUnpublishReason(e.target.value)}
-                placeholder="e.g. Correction needed for Maths marks"
-              />
-            </div>
-            <p className="text-xs text-gray-400 dark:text-gray-500">
-              Scope: {unpublishDialog.studentIds.length} student
-              {unpublishDialog.studentIds.length === 1 ? "" : "s"}
-            </p>
-          </div>
-          <DialogFooter>
-            <DialogClose render={<Button variant="outline" />}>
-              Cancel
-            </DialogClose>
-            <Button
-              onClick={confirmUnpublish}
-              disabled={busy || !unpublishReason.trim()}
-              className="bg-red-600 text-white hover:bg-red-700"
-            >
-              {busy && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
-              Unpublish
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <ActionDialog request={request} onChange={setRequest} />
+    </div>
+  );
+}
+
+/** Counters over a row of buttons: what each publishing card holds. */
+function StageBones({ tiles }: { tiles: number }) {
+  return (
+    <div className="space-y-3">
+      <div className="flex gap-2">
+        {Array.from({ length: tiles }, (_, i) => (
+          <Bone
+            key={i}
+            className={tiles === 1 ? "h-24 flex-1 rounded-lg" : "h-13 flex-1 rounded-lg"}
+          />
+        ))}
+      </div>
+      <Bone className="h-9 w-40 rounded-lg sm:h-7" />
     </div>
   );
 }

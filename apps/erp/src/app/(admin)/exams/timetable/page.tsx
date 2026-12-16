@@ -1,9 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { adminFetch, adminPatch, adminDelete } from "@nkps/shared/lib/admin-api";
-import { useUrlState } from "@nkps/shared/lib/hooks/use-url-state";
 import { Button } from "@nkps/shared/components/ui/button";
 import { Input } from "@nkps/shared/components/ui/input";
 import { Label } from "@nkps/shared/components/ui/label";
@@ -38,8 +37,8 @@ import {
   type TableColumns,
 } from "@nkps/shared/components/ui/data-table";
 import { TableExportButton } from "@nkps/shared/components/ui/table-export-button";
-import { AcademicSessionPicker } from "@nkps/shared/components/AcademicSessionPicker";
-import { useAcademicSession } from "@nkps/shared/lib/hooks/use-academic-session";
+import { HoldButton } from "@nkps/shared/components/ui/hold-button";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import {
   Plus,
   Pencil,
@@ -49,8 +48,14 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { formatClassName } from "@nkps/shared/lib/utils";
-import type { Class, ExamType, Subject } from "@nkps/shared/types";
+import {
+  ExamPageHeader,
+  ExamScopeBar,
+  PickFirst,
+} from "@/components/exams/ExamPageHeader";
+import { useExamScope } from "@/components/exams/ExamScope";
+import type { Subject } from "@nkps/shared/types";
+import { TableBones } from "@/components/exams/Bones";
 
 interface ExamSchedule {
   id: string;
@@ -86,15 +91,13 @@ const emptyForm: FormState = {
 };
 
 export default function TimetablePage() {
-  const [classes, setClasses] = useState<Class[]>([]);
-  const [examTypes, setExamTypes] = useState<ExamType[]>([]);
+  const {
+    classId: selectedClassId,
+    examTypeId: selectedExamTypeId,
+  } = useExamScope();
   const [allSubjects, setAllSubjects] = useState<Subject[]>([]);
   const [classSubjects, setClassSubjects] = useState<Subject[]>([]);
   const [schedules, setSchedules] = useState<ExamSchedule[]>([]);
-  // Filter state lives in the URL so back-navigation restores it (UX-1).
-  const [selectedClassId, setSelectedClassId] = useUrlState("class_id");
-  const [selectedExamTypeId, setSelectedExamTypeId] = useUrlState("exam_type_id");
-  const [loading, setLoading] = useState(true);
   const [loadingSchedules, setLoadingSchedules] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<ExamSchedule | null>(null);
@@ -102,53 +105,32 @@ export default function TimetablePage() {
   const [deleteTarget, setDeleteTarget] = useState<ExamSchedule | null>(null);
   const [saving, setSaving] = useState(false);
 
-  // Classes and exam types are both year-scoped, so this follows the session
-  // picker rather than the is_current flag.
-  const session = useAcademicSession();
-  const sessionId = session.sessionId;
-
-  const fetchInitial = useCallback(async () => {
+  const fetchSubjects = useCallback(async () => {
     const supabase = createClient();
-    let yearQuery = supabase.from("academic_years").select("id");
-    yearQuery = sessionId
-      ? yearQuery.eq("id", sessionId)
-      : yearQuery.eq("is_current", true);
-    const { data: current } = await yearQuery.maybeSingle();
-    if (!current) return;
+    const { data } = await supabase
+      .from("subjects")
+      .select("id, name, code, is_active, is_elective")
+      .eq("is_active", true)
+      .order("name", { ascending: true });
+    setAllSubjects((data as Subject[]) ?? []);
+  }, []);
 
-    const [classesRes, examsRes, subjectsRes] = await Promise.all([
-      supabase
-        .from("classes")
-        .select("*, streams:stream_id(name)")
-        .eq("academic_year_id", current.id)
-        .order("sort_order", { ascending: true }),
-      supabase
-        .from("exam_types")
-        .select("*")
-        .eq("academic_year_id", current.id)
-        .order("sort_order", { ascending: true }),
-      supabase
-        .from("subjects")
-        .select("id, name, code, is_active, is_elective")
-        .eq("is_active", true)
-        .order("name", { ascending: true }),
-    ]);
-    setClasses(classesRes.data ?? []);
-    setExamTypes((examsRes.data as ExamType[]) ?? []);
-    setAllSubjects((subjectsRes.data as Subject[]) ?? []);
-  }, [sessionId]);
-
+  const latestLoad = useRef(0);
   const fetchSchedules = useCallback(async () => {
+    const load = ++latestLoad.current;
     if (!selectedClassId || !selectedExamTypeId) {
       setSchedules([]);
+      setLoadingSchedules(false);
       return;
     }
     setLoadingSchedules(true);
     const res = await adminFetch(
       `/api/exam-schedules?exam_type_id=${selectedExamTypeId}&class_id=${selectedClassId}`
     );
+    if (load !== latestLoad.current) return;
     if (res.ok) {
       const { data } = (await res.json()) as { data: ExamSchedule[] };
+      if (load !== latestLoad.current) return;
       setSchedules(data);
     } else {
       toast.error("Failed to load exam schedule");
@@ -156,16 +138,18 @@ export default function TimetablePage() {
     setLoadingSchedules(false);
   }, [selectedClassId, selectedExamTypeId]);
 
+  const latestSubjectsLoad = useRef(0);
   const fetchClassSubjects = useCallback(async () => {
-    if (!selectedClassId) {
-      setClassSubjects([]);
-      return;
-    }
+    const load = ++latestSubjectsLoad.current;
+    // Cleared first: the last class's subjects must not judge this one's slots.
+    setClassSubjects([]);
+    if (!selectedClassId) return;
     const supabase = createClient();
     const { data } = await supabase
       .from("class_subjects")
       .select("subjects(id, name, code, is_active, is_elective)")
       .eq("class_id", selectedClassId);
+    if (load !== latestSubjectsLoad.current) return;
     if (data) {
       const subs = data
         .map((cs) => cs.subjects as unknown as Subject)
@@ -175,8 +159,8 @@ export default function TimetablePage() {
   }, [selectedClassId]);
 
   useEffect(() => {
-    fetchInitial().finally(() => setLoading(false));
-  }, [fetchInitial]);
+    void fetchSubjects();
+  }, [fetchSubjects]);
 
   useEffect(() => {
     fetchSchedules();
@@ -192,6 +176,23 @@ export default function TimetablePage() {
   const availableSubjectsForAdd = useMemo(() => {
     return classSubjects.filter((s) => !usedSubjectIds.has(s.id));
   }, [classSubjects, usedSubjectIds]);
+
+  // Slots left behind when a class's subject was swapped after the timetable was
+  // made. They still print on the admit card, but nobody can enter marks for them.
+  const strayIds = useMemo(() => {
+    if (classSubjects.length === 0) return new Set<string>();
+    const taught = new Set(classSubjects.map((s) => s.id));
+    return new Set(
+      schedules.filter((s) => !taught.has(s.subject_id)).map((s) => s.id)
+    );
+  }, [schedules, classSubjects]);
+
+  // While editing, the subject is fixed, so offer exactly the one being edited.
+  const subjectChoices: Pick<Subject, "id" | "name" | "code">[] = editing
+    ? editing.subjects
+      ? [editing.subjects]
+      : allSubjects.filter((s) => s.id === editing.subject_id)
+    : availableSubjectsForAdd;
 
   const openCreate = () => {
     setEditing(null);
@@ -318,81 +319,16 @@ export default function TimetablePage() {
 
   const table = useTableControls({ rows: schedules, columns });
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-6 w-6 animate-spin" />
-      </div>
-    );
-  }
-
   const canAdd =
     selectedClassId && selectedExamTypeId && availableSubjectsForAdd.length > 0;
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="font-heading text-2xl font-bold text-navy-900 dark:text-white">
-            Exam Timetable
-          </h1>
-          <p className="text-gray-500 dark:text-gray-400 mt-1">
-            Set the date, time, and room for each subject&apos;s paper per class
-            and exam. Admit cards embed this schedule automatically.
-          </p>
-        </div>
-        <AcademicSessionPicker state={session} />
-      </div>
-
-      <Card className="bg-white dark:bg-card rounded-2xl">
-        <CardContent className="pt-6 grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="space-y-1">
-            <Label>Exam</Label>
-            <Select
-              value={selectedExamTypeId}
-              items={examTypes.map((e) => ({ value: e.id, label: e.name }))}
-              onValueChange={(v) => v && setSelectedExamTypeId(v)}
-            >
-              <SelectTrigger>
-                <SelectValue placeholder="Select exam" />
-              </SelectTrigger>
-              <SelectContent>
-                {examTypes.map((e) => (
-                  <SelectItem key={e.id} value={e.id} label={e.name}>
-                    {e.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-          <div className="space-y-1">
-            <Label>Class</Label>
-            <Select
-              value={selectedClassId}
-              items={classes.map((c) => ({
-                value: c.id,
-                label: formatClassName(c),
-              }))}
-              onValueChange={(v) => v && setSelectedClassId(v)}
-            >
-              <SelectTrigger>
-                <SelectValue placeholder="Select class" />
-              </SelectTrigger>
-              <SelectContent>
-                {classes.map((c) => (
-                  <SelectItem
-                    key={c.id}
-                    value={c.id}
-                    label={formatClassName(c)}
-                  >
-                    {formatClassName(c)}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        </CardContent>
-      </Card>
+      <ExamPageHeader
+        title="Exam Timetable"
+        description="Date, time and room for each subject's paper. Admit cards print this automatically."
+      />
+      <ExamScopeBar />
 
       {selectedClassId && selectedExamTypeId ? (
         <Card className="bg-white dark:bg-card rounded-2xl">
@@ -418,120 +354,137 @@ export default function TimetablePage() {
               </p>
             )}
 
-            {loadingSchedules ? (
-              <div className="flex justify-center py-8">
-                <Loader2 className="h-5 w-5 animate-spin" />
-              </div>
-            ) : schedules.length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-gray-300 dark:border-gray-700 p-10 text-center">
-                <CalendarClock className="h-8 w-8 mx-auto mb-3 text-gray-400" />
-                <p className="text-sm text-gray-500">
-                  No subjects scheduled yet for this class + exam.
-                </p>
-              </div>
-            ) : (
-              <>
-              <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
-                <TableFilterSummary
-                  ctl={table}
-                  total={schedules.length}
-                  shown={table.rows.length}
-                  className="mb-0 mr-auto"
-            />
-                <TableExportButton
-                  ctl={table}
-                  filename="exam-timetable"
-                  title="Exam Timetable"
-                  featureKey="exam_timetable"
-                />
-              </div>
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <SortFilterHead ctl={table} col="subject" />
-                    <SortFilterHead ctl={table} col="date" className="w-32" />
-                    <SortFilterHead ctl={table} col="time" className="w-36" />
-                    <SortFilterHead ctl={table} col="room" className="w-24" />
-                    <SortFilterHead ctl={table} col="notes" />
-                    <TableHead className="w-20 text-right">Actions</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {table.rows.length === 0 && (
-                    <TableRow>
-                      <TableCell colSpan={6} className="py-10 text-center text-gray-500 dark:text-gray-400">
-                        No slots match the column filters.
-                      </TableCell>
-                    </TableRow>
-                  )}
-                  {table.rows.map((s) => {
-                    const subject =
-                      s.subjects ?? subjectNameById.get(s.subject_id);
-                    return (
-                      <TableRow key={s.id}>
-                        <TableCell className="font-medium">
-                          {subject?.name ?? "—"}
-                          {subject?.code && (
-                            <span className="text-xs text-gray-500 ml-1">
-                              ({subject.code})
-                            </span>
-                          )}
-                        </TableCell>
-                        <TableCell>
-                          {new Date(s.exam_date).toLocaleDateString("en-IN", {
-                            day: "2-digit",
-                            month: "short",
-                            year: "numeric",
-                          })}
-                        </TableCell>
-                        <TableCell className="tabular-nums text-xs">
-                          {s.start_time && s.end_time
-                            ? `${s.start_time.slice(0, 5)} – ${s.end_time.slice(0, 5)}`
-                            : s.start_time
-                            ? s.start_time.slice(0, 5)
-                            : "—"}
-                        </TableCell>
-                        <TableCell>{s.room ?? "—"}</TableCell>
-                        <TableCell className="text-xs text-gray-500 max-w-[240px] truncate">
-                          {s.notes ?? ""}
-                        </TableCell>
-                        <TableCell className="text-right">
-                          <div className="flex justify-end gap-1">
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              onClick={() => openEdit(s)}
-                              aria-label="Edit timetable slot"
-                              className="h-7 w-7 text-blue-600 dark:text-blue-400"
-                            >
-                              <Pencil className="h-3.5 w-3.5" />
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              onClick={() => setDeleteTarget(s)}
-                              aria-label="Delete timetable slot"
-                              className="h-7 w-7 text-red-600 dark:text-red-400"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </Button>
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                </TableBody>
-              </Table>
-              </>
+            {!loadingSchedules && strayIds.size > 0 && (
+              <p className="mb-3 flex items-start gap-2 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-300">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>
+                  {strayIds.size === 1
+                    ? "One paper is for a subject this class does not take, so its marks cannot be entered."
+                    : `${strayIds.size} papers are for subjects this class does not take, so their marks cannot be entered.`}{" "}
+                  Delete it and add the right subject, or add the subject to the
+                  class.
+                </span>
+              </p>
             )}
+
+            <SkeletonHandoff
+              loading={loadingSchedules}
+              skeleton={<TableBones columns={5} />}
+            >
+              {() =>
+                schedules.length === 0 ? (
+                  <div className="rounded-2xl border border-dashed border-gray-300 dark:border-gray-700 p-10 text-center">
+                    <CalendarClock className="h-8 w-8 mx-auto mb-3 text-gray-400" />
+                    <p className="text-sm text-gray-500">
+                      No subjects scheduled yet for this class + exam.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                  <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
+                    <TableFilterSummary
+                      ctl={table}
+                      total={schedules.length}
+                      shown={table.rows.length}
+                      className="mb-0 mr-auto"
+                />
+                    <TableExportButton
+                      ctl={table}
+                      filename="exam-timetable"
+                      title="Exam Timetable"
+                      featureKey="exam_timetable"
+                    />
+                  </div>
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <SortFilterHead ctl={table} col="subject" />
+                        <SortFilterHead ctl={table} col="date" className="w-32" />
+                        <SortFilterHead ctl={table} col="time" className="w-36" />
+                        <SortFilterHead ctl={table} col="room" className="w-24" />
+                        <SortFilterHead ctl={table} col="notes" />
+                        <TableHead className="w-20 text-right">Actions</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {table.rows.length === 0 && (
+                        <TableRow>
+                          <TableCell colSpan={6} className="py-10 text-center text-gray-500 dark:text-gray-400">
+                            No slots match the column filters.
+                          </TableCell>
+                        </TableRow>
+                      )}
+                      {table.rows.map((s) => {
+                        const subject =
+                          s.subjects ?? subjectNameById.get(s.subject_id);
+                        return (
+                          <TableRow key={s.id}>
+                            <TableCell className="font-medium">
+                              {subject?.name ?? "—"}
+                              {subject?.code && (
+                                <span className="text-xs text-gray-500 ml-1">
+                                  ({subject.code})
+                                </span>
+                              )}
+                              {strayIds.has(s.id) && (
+                                <span className="block text-xs font-normal text-amber-700 dark:text-amber-400">
+                                  Not a subject of this class
+                                </span>
+                              )}
+                            </TableCell>
+                            <TableCell>
+                              {new Date(s.exam_date).toLocaleDateString("en-IN", {
+                                day: "2-digit",
+                                month: "short",
+                                year: "numeric",
+                              })}
+                            </TableCell>
+                            <TableCell className="tabular-nums text-xs">
+                              {s.start_time && s.end_time
+                                ? `${s.start_time.slice(0, 5)} – ${s.end_time.slice(0, 5)}`
+                                : s.start_time
+                                ? s.start_time.slice(0, 5)
+                                : "—"}
+                            </TableCell>
+                            <TableCell>{s.room ?? "—"}</TableCell>
+                            <TableCell className="text-xs text-gray-500 max-w-[240px] truncate">
+                              {s.notes ?? ""}
+                            </TableCell>
+                            <TableCell className="text-right">
+                              <div className="flex justify-end gap-1">
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  onClick={() => openEdit(s)}
+                                  aria-label="Edit timetable slot"
+                                  className="h-7 w-7 text-blue-600 dark:text-blue-400"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  onClick={() => setDeleteTarget(s)}
+                                  aria-label="Delete timetable slot"
+                                  className="h-7 w-7 text-red-600 dark:text-red-400"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
+                              </div>
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                  </>
+                )
+              }
+            </SkeletonHandoff>
           </CardContent>
         </Card>
       ) : (
-        <div className="rounded-2xl border border-dashed border-gray-300 dark:border-gray-700 p-10 text-center">
-          <p className="text-sm text-gray-500">
-            Pick an exam and class to view or edit its schedule.
-          </p>
-        </div>
+        <PickFirst>Pick a class and an exam to see or fill its timetable.</PickFirst>
       )}
 
       {/* Add / edit dialog */}
@@ -550,10 +503,10 @@ export default function TimetablePage() {
               <Label>Subject</Label>
               <Select
                 value={form.subject_id}
-                items={(editing
-                  ? classSubjects
-                  : availableSubjectsForAdd
-                ).map((s) => ({ value: s.id, label: s.name }))}
+                items={subjectChoices.map((s) => ({
+                  value: s.id,
+                  label: s.name,
+                }))}
                 onValueChange={(v) => v && setForm({ ...form, subject_id: v })}
                 disabled={Boolean(editing)}
               >
@@ -561,14 +514,12 @@ export default function TimetablePage() {
                   <SelectValue placeholder="Pick subject" />
                 </SelectTrigger>
                 <SelectContent>
-                  {(editing ? classSubjects : availableSubjectsForAdd).map(
-                    (s) => (
-                      <SelectItem key={s.id} value={s.id} label={s.name}>
-                        {s.name}
-                        {s.code ? ` (${s.code})` : ""}
-                      </SelectItem>
-                    )
-                  )}
+                  {subjectChoices.map((s) => (
+                    <SelectItem key={s.id} value={s.id} label={s.name}>
+                      {s.name}
+                      {s.code ? ` (${s.code})` : ""}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
               {editing && (
@@ -667,12 +618,9 @@ export default function TimetablePage() {
               >
                 Cancel
               </Button>
-              <Button
-                onClick={confirmDelete}
-                className="bg-red-600 text-white hover:bg-red-700"
-              >
+              <HoldButton onConfirm={confirmDelete}>
                 Delete
-              </Button>
+              </HoldButton>
             </DialogFooter>
           </DialogContent>
         </Dialog>

@@ -26,6 +26,9 @@ import {
 } from "lucide-react";
 import type { AttendanceStatus } from "@nkps/shared/types";
 import { NativeSelect } from "@nkps/shared/components/ui/native-select";
+import { PageHandoff } from "@/components/portal/PageHandoff";
+import { AttendanceBodySkeleton, AttendanceSkeleton } from "@/components/portal/skeletons";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 
 interface ChildOption {
   student_id: string;
@@ -258,17 +261,11 @@ export default function ParentAttendancePage() {
     });
   };
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="h-8 w-8 animate-spin rounded-full border-4 border-navy-900 border-t-transparent" />
-      </div>
-    );
-  }
+  if (loading) return <PageHandoff loading skeleton={<AttendanceSkeleton />} />;
 
   const selectedChildInfo = children.find((c) => c.student_id === selectedChild);
 
-  return (
+  const content = (
     <div className="space-y-6">
       {/* Header */}
       <div className="flex items-start justify-between flex-wrap gap-4">
@@ -307,12 +304,8 @@ export default function ParentAttendancePage() {
         </p>
       )}
 
-      {loadingRecords ? (
-        <div className="flex items-center justify-center h-32">
-          <div className="h-6 w-6 animate-spin rounded-full border-2 border-navy-900 border-t-transparent" />
-        </div>
-      ) : (
-        <>
+      <SkeletonHandoff loading={loadingRecords} skeleton={<AttendanceBodySkeleton />}>
+        <div className="space-y-6">
           {/* Summary Cards */}
           <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
             <Card className="erp-card">
@@ -507,8 +500,10 @@ export default function ParentAttendancePage() {
               </CardContent>
             </Card>
           )}
-        </>
-      )}
+        </div>
+      </SkeletonHandoff>
     </div>
   );
+
+  return <PageHandoff skeleton={<AttendanceSkeleton />}>{content}</PageHandoff>;
 }

@@ -10,6 +10,8 @@
 // final result.
 
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { fetchAllRows } from "@nkps/shared/lib/fetch-all-rows";
+import { YEAR_ROSTER_STATUSES } from "@/lib/class-roster";
 import { computeCohortFinalResults, computeRanksForClass } from "@/lib/final-result";
 import type { ClassResultContext } from "@/lib/final-result";
 import type { FinalResult } from "@nkps/shared/types";
@@ -121,7 +123,7 @@ export async function buildGreenSheetData(
     .from("student_enrollments")
     .select("student_id, roll_number, students(id, full_name, admission_no)")
     .eq("class_id", cls.id)
-    .eq("status", "active")
+    .in("status", YEAR_ROSTER_STATUSES)
     .order("roll_number", { ascending: true, nullsFirst: false });
 
   const students = (enrollments ?? []).map((e) => {
@@ -149,13 +151,20 @@ export async function buildGreenSheetData(
     max_marks: number;
   }> = [];
   if (studentIds.length > 0 && examTypeIds.length > 0) {
-    const { data } = await supabase
-      .from("results")
-      .select("student_id, exam_type_id, marks_obtained, max_marks")
-      .eq("class_id", cls.id)
-      .in("student_id", studentIds)
-      .in("exam_type_id", examTypeIds);
-    results = (data ?? []) as typeof results;
+    // Paged: a class of 60 with ten subjects passes 1,000 rows at two exams,
+    // and a short read prints a lower total with no warning.
+    const { data, error } = await fetchAllRows((from, to) =>
+      supabase
+        .from("results")
+        .select("student_id, exam_type_id, marks_obtained, max_marks")
+        .eq("class_id", cls.id)
+        .in("student_id", studentIds)
+        .in("exam_type_id", examTypeIds)
+        .order("id")
+        .range(from, to)
+    );
+    if (error) throw new Error(`Could not read marks for the green sheet: ${error}`);
+    results = data as typeof results;
   }
 
   // Aggregate per-student per-exam totals.

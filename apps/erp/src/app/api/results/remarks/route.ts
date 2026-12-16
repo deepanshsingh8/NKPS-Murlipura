@@ -71,21 +71,24 @@ export async function GET(request: Request) {
         }
       }
 
-      const { data: enrollments } = await supabase
+      const { data: enrollments, error: enrollErr } = await supabase
         .from("student_enrollments")
         .select("student_id")
         .eq("class_id", classId);
+      if (enrollErr) throw enrollErr;
 
       const studentIds = (enrollments ?? []).map((e) => e.student_id);
       if (studentIds.length === 0) {
         return NextResponse.json({ remarks: [] });
       }
 
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("student_remarks")
         .select("student_id, remark, updated_at")
         .eq("exam_type_id", examTypeId)
         .in("student_id", studentIds);
+      // An empty answer would look like "no remarks yet" and get written over.
+      if (error) throw error;
 
       return NextResponse.json({ remarks: data ?? [] });
     }
@@ -216,15 +219,22 @@ export async function POST(request: Request) {
     // Restrict the batch to the class's active roster before any write.
     let scopedEntries = entries;
     if (classId) {
-      const { data: enrolled } = await admin
+      const { data: enrolled, error: enrolledErr } = await admin
         .from("student_enrollments")
         .select("student_id")
         .eq("class_id", classId)
         .eq("status", "active");
+      if (enrolledErr) throw enrolledErr;
       const enrolledIds = new Set(
         (enrolled ?? []).map((e) => e.student_id as string)
       );
       scopedEntries = entries.filter((e) => enrolledIds.has(e.student_id));
+      if (entries.length > 0 && scopedEntries.length === 0) {
+        return NextResponse.json(
+          { error: "None of these students are in this class now. Nothing was saved." },
+          { status: 400 }
+        );
+      }
     }
 
     // M10 — non-teacher capability holders (admin/staff/teacher-with-grant

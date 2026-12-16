@@ -104,22 +104,22 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           'Click "Add User" (top right).',
           'Fill "Full Name", "Email", "Phone (optional)".',
           'Pick a "Role" — admin, staff, teacher, student or parent.',
-          'Leave "Password" blank to auto-generate.',
-          'Click "Create User" — the success dialog shows the temporary password with a copy button.',
+          'Leave "Temporary password (optional)" blank unless you want to hand a password over in person.',
+          'Click "Create User" — they are emailed a one-time link to set their own password.',
         ],
         gotcha:
-          'The "Add User" button is hidden while the Registrations tab is open. If the welcome email fails you must copy the password out of that dialog yourself.',
+          'The "Add User" button is hidden while the Registrations tab is open. The email never contains a password, and its link expires after about an hour (they can then use Forgot password on the login page). If the email fails, the dialog shows a temporary password to copy and hand over yourself.',
       },
       {
         name: "Reset someone's password",
         steps: [
           "Find the row using the search box or a role tab.",
           'Click "Reset password" and confirm.',
-          "Copy the temporary password from the dialog and hand it over.",
+          "They are emailed a link to set a new password. The dialog also shows a temporary password — copy it and hand it over if the email does not reach them.",
         ],
         adminOnly: true,
         gotcha:
-          "This does not depend on email, so it is the way in when reset links are not arriving. Their old password stops working the moment you confirm, the temporary one is shown once and never again, and they are forced to set their own at next login. You cannot reset your own password here — use Change Password instead.",
+          "It works even when email is not going out, so it is also the fix for an account whose welcome email failed. Their old password stops working the moment you confirm, the temporary one is shown once and never again (it is not in the email), and they are forced to set their own at next login. You cannot reset your own password here — use Change Password instead.",
       },
       {
         name: "Change someone's role",
@@ -129,6 +129,18 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           "Choose the new role.",
         ],
         gotcha: "It saves immediately. There is no confirm step.",
+      },
+      {
+        name: "Make an admin a super admin",
+        steps: [
+          'Open the "Admins" tab.',
+          'Click "Super admin" on the row (it reads "Revoke super admin" if they already are one).',
+        ],
+        adminOnly: true,
+        needs:
+          "You must be a super admin yourself. The one exception: while nobody is a super admin yet, any admin may set the first one.",
+        gotcha:
+          "Super admin adds exactly one right: refunding fee payments directly and approving or rejecting refund requests. Everything else is the same for every admin. The last super admin cannot be revoked — grant someone else first. Changing their role away from admin clears the flag.",
       },
       {
         name: "Grant editor permissions",
@@ -158,7 +170,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
         steps: [
           'Open the "Registrations" tab — the badge shows the pending count.',
           "Use the Pending / Approved / Rejected / All sub-tabs.",
-          'Click "Approve" to create the account and email the login, or "Reject" with an optional reason.',
+          'Click "Approve" to create the account and email them a set-password link, or "Reject" with an optional reason.',
         ],
         gotcha:
           "Approval can raise a link warning when the new account could not be tied to a student record — you then have to use Link record yourself.",
@@ -190,6 +202,26 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
         ],
         gotcha:
           "There is no standalone registrations screen. Anything described as \"the Registrations page\" is really a tab on Users.",
+      },
+    ],
+    related: ["/administration/users"],
+  },
+  {
+    path: "/administration/audit-log",
+    title: "Audit Log",
+    purpose:
+      "Read-only history of who created, deleted or re-roled logins, reset passwords, changed editor permissions, handled registrations, and added, edited or deleted records.",
+    tasks: [
+      {
+        name: "See who changed something",
+        steps: [
+          'Open "Audit Log" under Administration.',
+          'Narrow it with "Show" — User accounts, Editor permissions, Registrations or Data changes.',
+          'Newest entries are first; click "Load older entries" at the bottom to go further back.',
+        ],
+        adminOnly: true,
+        gotcha:
+          "Data changes list which fields were touched, never their old or new values, and name the table rather than the record. Entries cannot be edited or deleted by anyone, including admins. A login deleted since shows as \"Deleted user\". Only changes made after the log was switched on (migration 134) appear.",
       },
     ],
     related: ["/administration/users"],
@@ -287,7 +319,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
         ],
         adminOnly: true,
         gotcha:
-          "The header checkbox selects every student matching the current filters, not just the visible page.",
+          "The header checkbox selects every student matching the current filters, not just the visible page. Each student is emailed a one-time link to set their own password; the results list anyone whose email could not be sent — fix those with Reset password on Users.",
       },
     ],
     related: ["/academics/classes", "/academics/years", "/administration/users", "/fees/payments"],
@@ -296,19 +328,19 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
     path: "/people/staff",
     title: "Staff",
     purpose:
-      "The staff directory, split into three tabs — Teachers, Management & Office, and Drivers & Helpers — with categories, contact details, photos, portal logins, and the teacher records that make someone selectable in every class, subject and timetable dropdown.",
+      "The staff directory, split into four tabs — Admin, Teaching, Additional Staff, and Drivers & Helpers — with categories, contact details, photos, portal logins, each person's full staff profile, and the teacher records that make someone selectable in every class, subject and timetable dropdown.",
     tasks: [
       {
         name: "Add a staff member",
         steps: [
-          "Pick the tab the person belongs on (Teachers, Management & Office, or Drivers & Helpers).",
+          "Pick the tab the person belongs on (Admin, Teaching, Additional Staff, or Drivers & Helpers).",
           'Click "Add Staff".',
           'Fill "Full Name *", "Subject / Designation *" and "Category *".',
           "Add email, phone, qualifications and photo if you have them.",
           "Save.",
         ],
         gotcha:
-          "Category drives what happens next: bus drivers and peons cannot be given a portal login at all. The category dropdown only offers categories for the tab you are on.",
+          "Category drives what happens next: Teaching and Additional Staff (Scout & Guide, NCC, coach, PTI) get a teacher login and a teacher record, so they can be timetabled; Admin (Principal, Vice Principal, CBSE portal in-charge, office assistant, front office) gets an office login; bus drivers and peons cannot be given a portal login at all. Emp No., bank, PAN and the rest go on the full profile afterwards.",
       },
       {
         name: "See a staff member's full details",
@@ -316,39 +348,49 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           "Click the person's name in the table.",
         ],
         gotcha:
-          "For a converted teacher the view also lists their employee ID, joining date, the subjects they can teach, and this year's class-teacher and subject assignments. Use the Edit button in the view (or the pencil on the row) to change anything.",
+          "For a converted teacher the view also lists their employee ID, joining date, the subjects they can teach, and this year's class-teacher and subject assignments. Use the Edit button in the view (or the pencil on the row) to change name, category or photo.",
+      },
+      {
+        name: "Fill in a staff member's full profile",
+        steps: [
+          "Click the person's name, then \"Full profile\".",
+          "Each section — Employee Basic Details, Official Info, Contact Info, Bank, Statutory & Experience, Driving Licence — has its own \"Edit\" button. Change the fields and click \"Save\".",
+          "Trainings and notices from the management are lists: click \"Add\" (or \"Edit\"), use \"Add training\" / \"Add notice\" for each entry, then \"Save\".",
+        ],
+        gotcha:
+          "PAN, Aadhaar, IFSC, PIN and mobile numbers are format-checked, so a typo is flagged on the field instead of being saved. Emp No. must be unique. Bank, PAN and Aadhaar are visible only to admins and editors with the Staff permission — teachers cannot see them.",
       },
       {
         name: "Create a portal login for a staff member",
         steps: [
           "Find the row and click the green person-plus icon.",
-          "Accept the confirm — it names the email the credentials go to.",
+          "Accept the confirm — it names the email the set-password link goes to.",
         ],
         adminOnly: true,
         needs:
           "The row must have an email and a login-eligible category. Without an email the cell reads \"No email\" instead.",
         gotcha:
-          "A green tick means the login already exists. Editors do not see this control at all.",
+          "A green tick means the login already exists. Editors do not see this control at all. If the toast says the email couldn't be sent, the login exists but nobody can use it yet — use Reset password on Users.",
       },
       {
         name: "Make someone selectable as a class or subject teacher",
         steps: [
           "Click the blue graduation-cap icon on the row (Convert to teacher).",
         ],
-        needs: "The category must be a teaching category and they must not already be linked.",
+        needs: "The category must be on the Teaching or Additional Staff tab, and they must not already be linked.",
         gotcha:
           "This is the step people miss. Until a staff member is converted to a teacher record they do not appear in the Class Teacher or subject-teacher dropdowns anywhere.",
       },
       {
         name: "Find someone who has been deactivated",
-        steps: ['Tick "Show inactive".'],
+        steps: ['Turn on "Show inactive".'],
         gotcha:
           "The list shows only active staff until you do. That is also the only way to reach a deactivated person's row — and the only way the Active column ever prints \"No\".",
       },
       {
         name: "Retire a teacher who has left the school",
         steps: [
-          'Open the "Teachers" tab.',
+          'Open the "Teaching" (or "Additional Staff") tab.',
           'Find them and click "Retire" in the Teacher record column.',
           "Confirm.",
         ],
@@ -358,7 +400,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
       {
         name: "Bring a retired teacher back",
         steps: [
-          'On the "Teachers" tab, find the row showing "Retired".',
+          'On the "Teaching" or "Additional Staff" tab, find the row showing "Retired".',
           'Click "Bring back".',
         ],
         gotcha:
@@ -367,7 +409,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
       {
         name: "Clear the amber “no staff profile” banner",
         steps: [
-          'Click "Review them" on the banner above the Teachers tab.',
+          'Click "Review them" on the banner above the Teaching tab.',
           "For each name: retire them if they have left, or add them back under Staff if they still work here — the records re-link by themselves.",
         ],
         needs:
@@ -383,7 +425,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           "If the sheet has no Category column, pick one for the whole batch on the preview step.",
         ],
         gotcha:
-          "Without a Category column every imported row lands in the single category you pick — there is no per-row override at that point.",
+          "Without a Category column every imported row lands in the single category you pick — there is no per-row override at that point. The template also carries every full-profile column (Emp No., joining date, PAN, bank, CTET/RTET, …); fill what you have. A profile cell in the wrong format is listed on the preview and left blank — the rest of the row still imports.",
       },
     ],
     related: ["/administration/users", "/academics/classes", "/timetable", "/transport/buses"],
@@ -638,7 +680,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
         steps: [
           'Click "Add House".',
           'Fill "Name *" and "Code".',
-          'Pick a "Colour", set "Sort Order", leave "Active" ticked.',
+          'Pick a "Colour", set "Sort Order", leave "Active" on.',
           'Click "Add House".',
         ],
         gotcha: "Names are unique regardless of case.",
@@ -647,7 +689,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
         name: "Retire a house",
         steps: [
           "Open the row's edit dialog.",
-          'Untick "Active".',
+          'Turn off "Active".',
         ],
         gotcha:
           "Prefer this to deleting. Deleting clears the house on every student's enrolment in every session.",
@@ -710,7 +752,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           'Click "Add Event".',
         ],
         gotcha:
-          '"Show on public website" is ticked by default. Untick it for anything internal.',
+          '"Show on public website" is on by default. Turn it off for anything internal.',
       },
       {
         name: "Filter by event type",
@@ -756,8 +798,28 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
     path: "/exams",
     title: "Exams",
     purpose:
-      "Hub page for the examination module — a tile each for Exam Types, Grade Master, Result Master, Header / Footer, Non-Scholastic Masters, Exam Timetable, Admit Cards, Results and Class Tests.",
+      "Where every class stands in an exam — timetable, marks, shown to parents, finalized — and the way into every exam screen. The sidebar has one entry per job (Schedule & Admit Cards, Marks Entry, Results & Publishing, Parent Meetings, Exam Setup); the screens inside a job are tabs across the top of the page.",
     tasks: [
+      {
+        name: "See what is left to do for an exam",
+        steps: [
+          'Pick the exam under "Exam".',
+          "Read across each class: Timetable, Marks, Shown to parents, Finalized.",
+          "Click a cell to open that screen with the class and exam already chosen.",
+        ],
+        gotcha:
+          "A subject counts under Marks as soon as ONE student has a mark in it, so a full count does not mean every student is entered. An amber mark beside the count lists the subjects nobody has started.",
+      },
+      {
+        name: "Keep the same class and exam across screens",
+        steps: [
+          "Pick a Class and Exam on any exam screen.",
+          "Move between the tabs, or to another exam screen — the choice comes with you.",
+          "Use the arrows beside Class to step to the previous or next class.",
+        ],
+        gotcha:
+          'If you have typed something that is not saved, you are asked before it is discarded — except by the Back button of the browser. Screens that only work on the running year say "This screen always shows the current session."',
+      },
       {
         name: "Set a new session up in the right order",
         steps: [
@@ -766,7 +828,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           "Only then enter marks, and publish last.",
         ],
         gotcha:
-          "The tiles are laid out for browsing, not as a running order. Result Master's ADVANCED tab is the step people skip, and skipping it is the single most damaging mistake in this module.",
+          "The Exam Setup tabs run in this order. Result Master's ADVANCED tab is the step people skip, and skipping it is the single most damaging mistake in this module.",
       },
     ],
     related: ["/exams/grade-master", "/exams/result-master", "/exams/results"],
@@ -782,7 +844,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
         steps: [
           'Choose the "Scholastic" or "Non-Scholastic" tab.',
           'Click "New Scale".',
-          'Type a "Name" and tick the default box if it should be the fallback.',
+          'Type a "Name" and turn on the default switch if it should be the fallback.',
           'Under "Grade bands" click "Add band" and fill Label, Min %, Max % per row.',
           'Under "Apply to classes" tick the classes, then "Create".',
         ],
@@ -823,6 +885,12 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           "The Weightage % you type here does NOT drive report cards. It only seeds the grid on Result Master → Advanced, and nothing is saved until you press Save there.",
       },
       {
+        name: "Delete an exam",
+        steps: ["Click the red bin on the row and confirm."],
+        gotcha:
+          "An exam that has marks, co-scholastic grades, marksheets, retests, remarks or datesheet rows can't be deleted. The message lists what is still attached.",
+      },
+      {
         name: "Balance a level to 100%",
         steps: [
           "Click a level card — All, Pre-Primary, Primary, Middle, Secondary or Sr. Sec.",
@@ -844,7 +912,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
       {
         name: "Create the master for a class",
         steps: [
-          "Pick a class and academic year.",
+          "Pick a Class (and the session, if it is not the current one).",
           'Click "Create Result Master".',
         ],
         adminOnly: true,
@@ -911,7 +979,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
         name: "Create a co-scholastic subject",
         steps: [
           'On the "Subjects" tab click "New Subject".',
-          'Enter a "Name" and "Sort Order", leave "Active" ticked.',
+          'Enter a "Name" and "Sort Order", leave "Active" on.',
           "Save.",
         ],
         adminOnly: true,
@@ -941,14 +1009,14 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
       {
         name: "Grade a class",
         steps: [
-          "Pick Class, Exam Type and Co-scholastic Subject — the grid only appears when all three are set.",
+          "Pick Class, Exam and Co-scholastic subject — the grid only appears when all three are set.",
           'Choose a grade in each cell ("—" clears it).',
           'Click "Save All".',
         ],
         needs:
           "Sub-subjects configured under Non-Scholastic Masters, a grade scale with bands, and active enrolments.",
         gotcha:
-          "These grades only reach the report card when Result Master → Advanced has \"include non-scholastic\" ticked.",
+          "These grades only reach the report card when Result Master → Advanced has \"include non-scholastic\" turned on.",
       },
     ],
     related: ["/exams/non-scholastic-masters", "/exams/publish"],
@@ -994,8 +1062,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
         name: "Generate admit cards",
         steps: [
           'Open the "Generate" tab.',
-          "Set Exam, Class and Template.",
-          'Click "Display students".',
+          "Pick Class, Exam and Template — the students appear by themselves.",
           'Tick rows and click "Download Selected (N)", or "Download Class (N)".',
         ],
         gotcha:
@@ -1055,7 +1122,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
         ],
         adminOnly: true,
         gotcha:
-          "Header and footer are stored PER TEMPLATE. Configuring Report Card does nothing for Admit Card. Unticking Active silently drops the block from the next render.",
+          "Header and footer are stored PER TEMPLATE. Configuring Report Card does nothing for Admit Card. Turning Active off silently drops the block from the next render.",
       },
     ],
     related: ["/exams/admit-cards", "/exams/white-sheet"],
@@ -1064,23 +1131,13 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
     path: "/exams/results",
     title: "Results",
     purpose:
-      "Read-only class and subject performance summary for one exam, plus the way into editing marks and historical import.",
+      "Read-only class and subject performance summary for one exam, plus historical import. Marks are entered under Marks Entry → Student Marks.",
     tasks: [
       {
         name: "Review a class's performance",
-        steps: ["Pick Class and Exam Type.", "Read the summary cards and subject breakdown."],
+        steps: ["Pick Class and Exam.", "Read the summary cards and subject breakdown."],
         gotcha:
           "The pass rate shown here is a fixed 40% cut-off, NOT your Result Master pass criteria. Treat it as indicative only.",
-      },
-      {
-        name: "Edit one student's marks",
-        steps: [
-          'Click "Edit student results".',
-          "Filter by class and exam, or search for the student, then click them.",
-          'Expand an exam card, edit "Obtained" and click "Save".',
-        ],
-        gotcha:
-          'Published rows are locked — only "Unlock" shows. Unlocking makes the published marksheet inconsistent until you re-publish from Publish & Finalize.',
       },
       {
         name: "Import results from the old ERP",
@@ -1094,7 +1151,34 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           "It auto-creates missing classes, subjects and exam types. Those synthetic exam types arrive with no weightage, so imported years compute a zero final result until you configure Result Master → Advanced for them.",
       },
     ],
-    related: ["/exams/publish", "/exams/result-master", "/teacher/results"],
+    related: ["/exams/results/edit", "/exams/publish", "/exams/result-master"],
+  },
+  {
+    path: "/exams/results/edit",
+    title: "Student Marks",
+    purpose:
+      "Enter or correct any student's marks in any subject, whoever teaches it. Teachers enter marks for their own subjects from their own login.",
+    tasks: [
+      {
+        name: "Enter or edit a student's marks",
+        steps: [
+          "Pick a Class to list its students, or search by name or admission number, then click the student.",
+          "Open the exam — the one picked under Exam opens by itself.",
+          'Type marks under "Obtained" for as many subjects as you like.',
+          'Click "Save marks", or "Save & next student" to carry on down the list.',
+        ],
+        needs: "Subjects assigned to the class, and an exam type for its level.",
+        gotcha:
+          'Published rows are locked — only "Unlock" shows. Unlocking hides them from parents until you publish again from Publish & Finalize.',
+      },
+      {
+        name: "Remove a mark",
+        steps: ["Click the red bin on the row.", 'Click "Delete" to confirm.'],
+        gotcha:
+          "Emptying the box does not remove a mark; the bin does. A student with no mark is different from one who scored 0.",
+      },
+    ],
+    related: ["/exams/results", "/exams/publish", "/teacher/results"],
   },
   {
     path: "/exams/publish",
@@ -1105,9 +1189,9 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
       {
         name: "Stage 1 — make marks visible online",
         steps: [
-          "Pick Class and Exam Type.",
-          'Check the "Published N / M" counter.',
-          'Click "Publish all".',
+          "Pick Class and Exam.",
+          'Check the "Published N / M" counter under "1 · Show to parents online".',
+          'Click "Publish all", check the class and exam named in the question, and click "Publish".',
         ],
         gotcha:
           "This is what gates parent and student visibility. Unpublished marks still show in Result Master → Preview, so \"it works for me but parents see nothing\" is normal and this is the fix. Publishing also locks the rows against editing.",
@@ -1115,9 +1199,9 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
       {
         name: "Stage 2 — freeze the marksheets",
         steps: [
-          'Review the Students / Finalized / Pending tiles under "Stage 2 · Finalize Marksheet".',
+          'Review the Students / Finalized / Pending tiles under "2 · Freeze the official marksheets".',
           'Click "Finalize all", or tick rows and click "Finalize selected (N)".',
-          "When re-finalizing, type a reason when prompted.",
+          "Confirm. If any are already finalized, a reason is asked for first.",
         ],
         gotcha:
           "A snapshot is frozen — later mark edits do NOT change a finalized marksheet. Fixing marks and re-finalizing is the only correction path, and each one bumps the version.",
@@ -1125,8 +1209,8 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
       {
         name: "Year-final marksheet",
         steps: [
-          'With a class selected, scroll to "Year-Final Marksheet".',
-          'Click "Finalize all".',
+          'With a class selected, scroll to "Year-Final Marksheet" at the bottom.',
+          'Click "Finalize all", then "Finalize year".',
         ],
         gotcha:
           "This runs off the class's academic year, not the exam-type selector. Snapshotting a class whose Advanced weightages were never saved freezes zeros into the official year-final PDFs.",
@@ -1192,7 +1276,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
       {
         name: "Record retest marks",
         steps: [
-          "Set Class, Parent exam and Retest date.",
+          "Pick the Class, the Exam that was failed, and the Retest date.",
           "Review the eligibility table.",
           'Type "Retest marks" — the Outcome computes on blur and can be overridden.',
           'Click "Save retest marks".',
@@ -1248,7 +1332,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
       {
         name: "Export the consolidated sheet",
         steps: [
-          "Pick Academic Year, then Class.",
+          "Pick Class (and the session, if it is not the current one).",
           'Check the preview — each exam header shows its weight, e.g. "Annual (40%)".',
           'Click "CSV" or "PDF".',
         ],
@@ -1319,14 +1403,48 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           "Pick a class and find the student with the search box.",
           'Click the row, or its "View Fees" button.',
           'Click "Record Payment".',
-          'Choose the instalment in the "Fee" dropdown, enter the "Amount" and pick a "Payment Method".',
+          'Under "Fees being paid", tick everything the parent is paying for: any instalments (each shows what it still owes) and, for a student on the bus, the months under "Bus fee". One payment can mix both. A grey month is not yet due and can be ticked to take the bus fee in advance — "Tick rest of session" ticks every unpaid month for a parent paying the whole year; "Tick all due" ticks only what is owed today. June is never listed: the bus does not run that month and no fee is charged for it.',
+          'The "Amount" fills in with what the ticked fees still owe; lower it to part-pay. Pick a "Payment Method".',
+          'Set "Payment Date" to the day the parent paid — it starts at today and cannot be a future date.',
           "Fill the cheque, bank-transfer or online block that appears.",
           'Click "Record Payment" — the toast carries the receipt number.',
         ],
         needs:
           "A fee structure must already exist for that class and stream, or the Fee dropdown is empty and the save fails. A transport line only appears if the student has a stop assigned AND that stop has a fee.",
         gotcha:
-          "The Outstanding Dues panel shows dues as of today — instalments falling due later this session are deliberately excluded.",
+          'The Outstanding Dues panel shows dues as of today — instalments falling due later this session are deliberately excluded. Paid there is cash; Discount is shown on its own, and "Unpaid by quarter" names the quarters still owed. Each fee card shows its quarter, whether it is paid, part paid, due or not yet due, and what was paid, discounted and is still outstanding on it. Several fees taken together print as one receipt — bus months alone read "For April – June 2026", a mix lists each fee — and appear in Payment History as one row per fee, sharing the receipt number with a /1, /2… suffix. The money clears the earliest-due fee first: every fee but the last-due one must be paid in full, and only that one can be part-paid. A paid instalment or month cannot be ticked. The transport card shows each month: green paid, amber part-paid, red due, grey not yet due, and a dashed outline for a month the student was not on the bus; June is left out because it is not charged, so the year is eleven bus months and Q1 reads "April – May". Each month is charged at the stop the student was on that month. If the cards show no Paid/Due line under them, the window is on an older build — reload the page (a "new version is available" toast offers it).',
+      },
+      {
+        name: "Move on to the next student",
+        steps: [
+          'After recording a payment, click "Next student" on the confirmation — or the "Next student" button above the student\'s name.',
+          'Type the next name, admission number or father\'s name in "Search Another Student". Typing closes the current student and lists the matches.',
+          "Click the student, or press Enter when only one matches.",
+        ],
+        gotcha:
+          '"Back to student list" returns to the list with your last search still applied. There is no need to leave Payment Management or refresh the page.',
+      },
+      {
+        name: "Correct a payment's date, mode or details",
+        steps: [
+          'Scroll to "Payment History".',
+          "Click the pencil icon on the row.",
+          'Change the "Payment Date", the "Payment Method" and the cheque, bank-transfer or online details that appear — for a transport payment, also "For Month".',
+          "Give a reason of at least five characters.",
+          'Click "Save Correction" — or, as an editor, "Submit Request" for an admin to approve at Fees → Change Requests.',
+        ],
+        gotcha:
+          'A change to cheque, bank transfer or online needs that method\'s details, and switching method clears the details that no longer apply. The date cannot be in the future. Discounts, payments made through the online gateway and refunded payments have no pencil. A corrected row shows "Corrected" next to its method — hover for who changed what, when and why — and its receipt notes the correction. While a correction waits for approval the row shows "Correction requested" instead of the pencil.',
+      },
+      {
+        name: "Check which month a payment covers",
+        steps: [
+          'Scroll to "Payment History".',
+          'Read the "Month" column — it is the month the fee was for, which can differ from the payment date.',
+          'To see every payment for one month, click the "Month" header and tick that month.',
+        ],
+        gotcha:
+          'A bus payment saved before months were required shows "No month · set month" in amber — click it to set the month it was for. Until then it counts toward the total but not toward any month. Instalments take their month from the fee schedule.',
       },
       {
         name: "Download a receipt",
@@ -1336,6 +1454,18 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
         ],
       },
       {
+        name: "Send the parent a WhatsApp fee reminder",
+        steps: [
+          "Open the student's record.",
+          'Click "WhatsApp Reminder" next to "Record Waiver".',
+          'Check the amount and recipient, then click "Send reminder".',
+        ],
+        needs:
+          "WhatsApp must be configured by an admin. The button is off when nothing is pending today.",
+        gotcha:
+          "It quotes today's dues including any late fee. One reminder per family per day.",
+      },
+      {
         name: "Refund a payment",
         steps: [
           'Click "Refund" on the row in Payment History.',
@@ -1343,17 +1473,51 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           'Click "Confirm Refund".',
         ],
         gotcha:
-          "Editors cannot refund directly — the dialog becomes \"Request Refund\" and files a change request an admin approves at Fees → Change Requests. One refund per payment; it can be partial but not split.",
+          "Only a super admin refunds directly. For everyone else — editors and other admins — the dialog becomes \"Request Refund\" and files a change request a super admin approves at Fees → Change Requests; the payment stays as it is, and the student's dues only move once it is approved. A row shows \"Refund requested\" while one is pending. One refund per payment; it can be partial but not split.",
       },
       {
         name: "Record a waiver or concession",
         steps: [
           'Click "Record Waiver".',
-          "Pick the fee structure, enter the amount and a reason.",
-          'Click "Record Waiver".',
+          'For one instalment: keep "One instalment", pick it (each shows what it still owes; a fully paid one can\'t be picked), enter the amount and a reason, and click "Record Waiver".',
+          'For a concession across the rest of the year: choose "Spread across unpaid", enter the total and a reason, check the split, and click "Record Discounts".',
         ],
         gotcha:
-          "A waiver counts toward no-dues without a cash receipt, and can never be refunded.",
+          'A waiver counts toward no-dues without a cash receipt, and can never be refunded. Only one discount per instalment is allowed, and a second is refused while one is still waiting for approval — change the existing one instead. "Spread across unpaid" splits the total in proportion to what each unpaid instalment still owes and skips instalments that already have a discount; for an editor it files one request per instalment, which an admin can approve together. In Payment History a discount shows its own amount with "Discount" as the method, and its receipt reads "Discount Allowed". A discount still waiting for approval shows under its instalment as "… discount awaiting approval".',
+      },
+      {
+        name: "Change or remove a discount",
+        steps: [
+          'In "Payment History", click the pencil on the discount row.',
+          'Enter the new amount and a reason, then "Save" — or click "Remove discount".',
+        ],
+        gotcha:
+          "An editor's change or removal goes to an admin for approval. A new amount can't exceed what the instalment still owes (not counting this discount). Removing a discount makes the amount it covered payable again. Both are kept in the fee audit log.",
+      },
+      {
+        name: "Bring fee records over from the old ERP",
+        steps: [
+          'In the old software, export the "Day Book (Head wise) Report" for the whole session to date, as .xls — do not edit it.',
+          'Above the class picker, click "Import Day Book (Head wise)". The dialog links a step-by-step guide.',
+          "Pick the session, choose the file, and click \"Preview\". Nothing is written yet.",
+          'Check the reconciliation: the file\'s own total, what was read, and what will be imported. Map any class or fee head it did not recognise — a Bus Fee / Transport column goes to "Transport".',
+          'Read the counters: "already imported" and "already in ERP" are skipped; "repeated in file" means the same receipt appears twice in the file and is counted once; "need review" are held back; errors and conflicts block the import until fixed.',
+          'Click "Import". The batch appears under "Import history" with a Revert.',
+        ],
+        needs:
+          "The session's fee schedule must be published for every class in the file, and a student whose receipt carries a bus fee must have a bus stop (with a fee) assigned for the session.",
+        gotcha:
+          'Re-uploading a later export is safe: a receipt is matched by its old receipt number and skipped if it is already in. A receipt that was entered by hand on the fee desk — same student, same date, same amount — is skipped as "Already in ERP". When a student has a hand-entered payment that matches nothing in the file, all of that student\'s remaining receipts are held back as "Needs review" and the row names the payments to check in Payment History; tick "import their receipts too" once you are sure they are different money. A tuition or admission head fills that head\'s instalments oldest first; a bus-fee head fills the student\'s bus months oldest first (June is never charged). A receipt whose total changed since it was imported is a conflict — correct or revert it, then re-run. A file whose receipts are mostly dated outside the selected session is refused, so it cannot be imported into the wrong year.',
+      },
+      {
+        name: "Undo a day-book import",
+        steps: [
+          'Click "Import history" above the class picker to expand it — it starts collapsed.',
+          'Click "Revert" on the batch.',
+          "Paste the batch id to confirm, then click \"Revert permanently\".",
+        ],
+        gotcha:
+          "Admin-only. The revert is refused if anything has been built on the batch's rows since.",
       },
     ],
     related: ["/fees/academic", "/fees/dues", "/fees/change-requests"],
@@ -1371,11 +1535,33 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           'Switch between the "Dues (N)" and "No Dues (N)" tabs.',
         ],
         gotcha:
-          "Dues are counted as of TODAY. \"Due Till Date\" and \"Annual Fee\" are deliberately different numbers — later instalments show in the annual figure but are not arrears. A student who left is counted as of their leaving date instead: the grey badge next to their name carries that date, and a \"Left On\" column appears in the export.",
+          "Dues are counted as of TODAY. \"Full breakup\" (the default) shows how each due was arrived at; \"Summary\" shows only what is owed. \"Due Till Date\" is the highlighted column and stays in view while you scroll sideways. The school fee and the bus fee are counted separately: for each, To Be Paid − Paid − Discount = Due, and School Fee Due + Transport Due + Late Fee = Due Till Date. Tuition paid ahead does not cover an unpaid bus fee. \"Total Due\" is what is still owed for the whole session, later instalments included. A student admitted during the session is charged the bus from their admission month. The column headings stay in place while the rows scroll, and the sideways scrollbar is at the bottom of the table. A student who left is counted as of their leaving date instead: the grey badge next to their name carries that date, and a \"Left On\" column appears in the export.",
+      },
+      {
+        name: "See what is owed quarter by quarter",
+        steps: [
+          'Open the "Quarter-wise" tab.',
+          'Pick "Due till today" (what has fallen due and is unpaid) or "Whole session" (everything still unpaid, due yet or not).',
+          'Leave "Only students who owe" ticked to hide students who are clear, and export the sheet with the export button.',
+        ],
+        gotcha:
+          'A quarter is the session quarter its instalment falls due in (April–June is Q1), so a class with three instalments shows nothing under one quarter. Transport is the bus fee, kept apart. "Paid Ahead" is money paid beyond its own instalment — on a later quarter, or against no current instalment — and it counts against the total; that is why a total can be lower than its quarters. On "Due till today" the Total equals the Dues tab\'s figure.',
       },
       {
         name: "Go from a defaulter to taking their money",
         steps: ["Click the student's name — it links straight to their payment screen."],
+      },
+      {
+        name: "Send a parent a WhatsApp fee reminder",
+        steps: [
+          'On the "Dues (N)" tab, click the green message icon at the end of the row.',
+          "Check the amount and who it goes to, add a note if you like.",
+          'Click "Send reminder".',
+        ],
+        needs:
+          "WhatsApp must be configured by an admin; until then the dialog opens but Send is off. The student needs a father, mother or guardian mobile on their record.",
+        gotcha:
+          "The amount quoted is today's dues including any late fee — the same figure as the Dues column. One reminder per family per day; a second attempt is refused.",
       },
     ],
     related: ["/fees/payments", "/fees/academic"],
@@ -1384,7 +1570,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
     path: "/fees/change-requests",
     title: "Fee Change Requests",
     purpose:
-      "The approval queue for editor-filed proposals to modify recorded fee payments.",
+      "The approval queue for proposals to modify recorded fee payments — editor edits, deletes and waivers, and every refund request.",
     tasks: [
       {
         name: "Approve or reject a request",
@@ -1394,14 +1580,57 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           'Check the "Payment for" / "Waiver for" header — it names the student, the fee head and the session the request is about.',
           'Read the "Proposed change" diff.',
           'Click "Approve & apply" or "Reject".',
+          'A card marked "Needs super admin" is a refund — only a super admin sees Approve and Reject on it.',
         ],
         adminOnly: true,
         gotcha:
           'An amber "Row drifted since this request was filed" banner means the payment changed after the request — approving overwrites the live values. Approving a delete request deletes the payment row. A field shown as "Unknown record" means the student or fee head it pointed at has since been deleted; do not approve it blind.',
       },
       {
+        name: "Approve or reject several requests at once",
+        steps: [
+          'On the "Pending" tab, set "Rows" under the list to 40, 50 (the default) or 100 to review that many on one page, and click "Compact" above the list to see them as one row each.',
+          "Read down the page, then tick the requests to approve — or tick the box at the top of the bar (or of the table) to select every approvable request on this page.",
+          'On a long queue, "Every page" ticks every approvable request on every page, and "Select duplicates" every flagged duplicate. Ticks stay put as you move between pages.',
+          'Click "Approve selected" or "Reject selected" and confirm. The button counts how many are done.',
+          "Read the summary: how many went through, and why any did not.",
+        ],
+        adminOnly: true,
+        gotcha:
+          'Each request is checked again and applied one after another, oldest first, exactly as a single approval would be — of two identical discounts the earlier is applied and the later is refused as a duplicate. Duplicates rejected in bulk get the "Duplicate: …" note automatically. Refunds can be ticked only by a super admin. The page box selects only requests that can be approved as they stand; tick a flagged one by hand to reject it.',
+      },
+      {
+        name: "See more requests on one page",
+        steps: [
+          'Set "Rows" under the list to 10, 20, 40, 50 or 100.',
+          'Click "Compact" above the list for one row per request, or "Detailed" for the full cards. The layout is remembered on this browser.',
+        ],
+      },
+      {
+        name: "Clear a discount request that can't be approved",
+        steps: [
+          'On the "Pending" tab, look for a red or amber badge on the card: "Already applied — duplicate", "Duplicate of an earlier request", "More than is still owed" or "Can\'t be applied".',
+          "Open the request — the note under the header says what is wrong and what to do.",
+          'For a duplicate, click "Reject as duplicate". The reason is filled in for the requester.',
+          'For "Duplicate of an earlier request", approve one of the two and reject the other.',
+        ],
+        adminOnly: true,
+        gotcha:
+          '"Approve & apply" is disabled on a discount that is already applied, is more than the family still owes, or points at an instalment that no longer exists — approving it could only fail. Approving one of two identical requests turns the other into "Already applied — duplicate".',
+      },
+      {
         name: "Cancel your own request",
         steps: ['Open the request and click "Cancel request".'],
+        gotcha:
+          "If your request shows a duplicate badge, the same discount is already applied or already waiting — cancel the extra copy.",
+      },
+      {
+        name: "See who approved or rejected a request",
+        steps: [
+          'Switch to the "Approved", "Rejected" or "Cancelled" tab.',
+          'Each card shows "Approved by …" (or Rejected / Cancelled by) under the filer\'s name.',
+          "Open the request for the reviewer's name with the date and time of the decision.",
+        ],
       },
     ],
     related: ["/fees/payments"],
@@ -1466,6 +1695,18 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
         gotcha:
           'A student whose stop is on no bus route shows "No route covers this stop" on the assignments page. The fix is here, not there.',
       },
+      {
+        name: "Message the parents of everyone on a bus",
+        steps: [
+          "Click the green message icon on the bus row.",
+          'Read the count of families that will be reached, then type under "Your message *".',
+          'Check "What the parent receives", then click "Send to N families".',
+        ],
+        needs:
+          "WhatsApp must be configured (an admin adds the school's WhatsApp Business keys and gets the templates approved); until then the dialog opens but Send is off. Only students with an active enrolment on this bus in the current session are included, and each family gets one message even with two children aboard.",
+        gotcha:
+          "A student with no father, mother or guardian mobile on their record is listed in the dialog and silently left out of the send — fix the number under People → Students. At most five notices per bus per hour.",
+      },
     ],
     related: ["/transport/stops", "/transport/drivers", "/transport/assignments"],
   },
@@ -1496,14 +1737,26 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
         steps: [
           "Narrow by class, or search by name or admission number.",
           "Click the blue pencil on the student's row.",
-          'Tick "Uses school transport".',
+          'Turn on "Uses school transport".',
           'Pick a "Bus Stop", optionally a "Bus (optional)", and a "Direction".',
           'If the direction is not both sides, enter a "Custom one-side fee (₹)".',
+          'Set "Change takes effect from" — today for a change happening now, an earlier date for one that already happened.',
           'Click "Save".',
         ],
         needs: "The stop must exist and carry a fee for this year.",
         gotcha:
-          "A one-way rider without a custom fee is refused — the flat stop fee covers both legs, so saving without it would bill them wrong. Changing the stop clears a bus that no longer serves it.",
+          "A one-way rider without a custom fee is refused — the flat stop fee covers both legs, so saving without it would bill them wrong. Changing the stop clears a bus that no longer serves it. The bus fee is charged month by month at the arrangement in force: the new stop's fee from the month of the date you pick, the old one before it.",
+      },
+      {
+        name: "See or correct a student's transport history",
+        steps: [
+          "Click the blue pencil on the student's row.",
+          'Read "Transport history": what the arrangement was from each date.',
+          'To record a change that happened earlier (for example a stop changed before this screen asked for dates), click "Record a past change", give the date it took effect and the arrangement from then, and click "Record change".',
+          "To remove an entry made by mistake, click its red trash icon.",
+        ],
+        gotcha:
+          "The bus fee for each month is the arrangement in force that month, so every entry here re-prices the bus fee from its month on. A temporary change on Transport → Changes (one with an end date) never appears here — it changes the pickup, not the fee.",
       },
       {
         name: "Quick-assign the suggested bus",
@@ -1516,10 +1769,11 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
         name: "Remove a student from transport",
         steps: [
           "Click the red trash icon on the row.",
+          'Set "Off the bus from" to the date they stopped using it.',
           'Read the summary and click "Remove from transport".',
         ],
         gotcha:
-          "The transport charge is derived from these columns, not stored as ledger rows — so clearing them removes the unpaid transport dues for the WHOLE year, including months already ridden. Receipted payments are kept.",
+          "No bus fee is charged from that month on. The months they rode before it stay billed, and anything unpaid for them is still due. Receipted payments are kept.",
       },
     ],
     related: ["/transport/stops", "/transport/buses", "/transport/changes", "/fees/payments"],
@@ -1557,6 +1811,25 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
 
   // ── Timetable ────────────────────────────────────────────────────────────
   {
+    path: "/timetable/setup",
+    title: "Setup & Checks",
+    purpose:
+      "The once-a-year timetable tools in the order you use them: Period Templates, then Auto Generate or Import from Excel, then Clash Check.",
+    tasks: [
+      {
+        name: "Build a new year's timetable",
+        steps: [
+          'Step 1 — open "Period Templates" and make sure a template has the right period times.',
+          'Step 2 — open "Auto Generate" to fill classes from a template, or "Import from Excel" to bring in an existing timetable.',
+          'Step 3 — open "Clash Check" and fix anything listed under Needs attention.',
+        ],
+        gotcha:
+          "Single periods are not edited here — that is Class Timetable. The Clash Check card shows the live count, so a green \"No clashes\" means there is nothing to open it for.",
+      },
+    ],
+    related: ["/timetable", "/timetable/templates", "/timetable/generate", "/timetable/import", "/timetable/clashes"],
+  },
+  {
     path: "/timetable/templates",
     title: "Period Templates",
     purpose:
@@ -1583,22 +1856,25 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
         gotcha: "Every template must include a lunch slot, or the save is rejected.",
       },
     ],
-    related: ["/timetable/generate", "/timetable"],
+    related: ["/timetable/setup", "/timetable/generate", "/timetable"],
   },
   {
     path: "/timetable/teachers",
     title: "Teacher Timetable",
-    purpose: "One teacher's week across all classes, and the way into marking them absent.",
+    purpose: "Every teacher's weekly load, and one teacher's dated week across all classes with their absences and cover.",
     tasks: [
       {
         name: "View a teacher's week",
-        steps: ['Choose from "Select a teacher...".', "Read the grid."],
+        steps: [
+          "Click a teacher in the list — search by name, ID or subject, or filter to \"Absent today\" or \"No periods\".",
+          "Read the grid. Use the arrows and \"This week\" to move between weeks.",
+        ],
         gotcha:
           "One slot can show several cards. A coach running a shared activity really is with more than one class at that time; the group name follows the subject.",
       },
       {
-        name: "Print a teacher's timetable",
-        steps: ['Choose from "Select a teacher...".', 'Click "Print".'],
+        name: "Download a teacher's timetable",
+        steps: ["Open the teacher.", 'Click "Download PDF".'],
         gotcha:
           "A coach running a shared activity appears once per class in the same slot, so their sheet shows all of those sections stacked in that cell.",
       },
@@ -1610,7 +1886,17 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           'Click "Mark absent".',
         ],
         gotcha:
-          "This only RECORDS the absence. Assigning who covers each period happens on Timetable → Substitutions.",
+          "This only RECORDS the absence. Assigning who covers each period happens on Timetable → Substitutions — the toast after saving and the day's \"Assign cover\" link both go straight there.",
+      },
+      {
+        name: "See or undo an absence",
+        steps: [
+          "Open the teacher and go to the week.",
+          'An absent day shows a red "Absent" badge with how many periods are covered; each affected period says who is covering it or "No cover yet".',
+          'Click "Mark present" under the badge to remove an absence recorded by mistake.',
+        ],
+        gotcha:
+          "Mark present deletes the absence AND every substitute assigned for it that day — the confirmation says how many.",
       },
     ],
     related: ["/timetable/substitutions", "/timetable"],
@@ -1634,9 +1920,19 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           "Candidates are only teachers free in that slot, ranked with reasons. If there are none you are told to combine classes or reschedule.",
       },
       {
-        name: "Print the day's substitution sheet",
-        steps: ["Set the Date.", 'Click "Print sheet".'],
+        name: "Download the day's substitution sheet",
+        steps: ["Set the Date.", 'Click "Download sheet".'],
         gotcha: "Disabled when nobody is absent that day.",
+      },
+      {
+        name: "Remove an absence marked by mistake",
+        steps: [
+          "Set the Date.",
+          'Click the "×" beside the teacher in the "Absent on ..." list, or select them and click "Mark present".',
+          'Confirm with "Mark present".',
+        ],
+        gotcha:
+          "Any substitutes already assigned for that absence are removed with it — the confirmation says how many, so the covering teachers can be told.",
       },
     ],
     related: ["/timetable/teachers", "/timetable"],
@@ -1667,7 +1963,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           "One line per booking, not per pair of classes — a coach taking four sections is a single row reading \"VI-A, VI-B, VII-A, VII-B\", not six.",
       },
     ],
-    related: ["/timetable", "/timetable/teachers"],
+    related: ["/timetable/setup", "/timetable", "/timetable/teachers"],
   },
   {
     path: "/timetable/generate",
@@ -1690,7 +1986,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           "Without Replace ticked, existing periods are left alone and those slots count as skipped. Read the \"Skipped slots\" list — it names the reason for each.",
       },
     ],
-    related: ["/timetable/templates", "/timetable", "/academics/subjects"],
+    related: ["/timetable/setup", "/timetable/templates", "/timetable", "/academics/subjects"],
   },
   {
     path: "/timetable/import",
@@ -1722,18 +2018,27 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           "Both columns are optional, so a sheet written before they existed imports exactly as it always did. Two rows sharing a Section, Day, Period AND Group is still an error, and a teacher in two places at once is still an error unless those rows say Shared.",
       },
     ],
-    related: ["/timetable", "/timetable/generate"],
+    related: ["/timetable/setup", "/timetable", "/timetable/generate"],
   },
   {
     path: "/timetable",
     title: "Class Timetable",
     purpose:
-      "One class's weekly Mon-Sat period grid, which repeats for the whole academic year.",
+      "Every class's timetable progress, and each class's weekly Mon-Sat period grid, which repeats for the whole academic year.",
     tasks: [
+      {
+        name: "See which classes' timetables are finished",
+        steps: [
+          "Open the page — it lands on the list of classes for the selected year.",
+          'Use the chips — "Complete", "Has gaps", "Not started", "Missing teachers" — or search by class or class teacher.',
+        ],
+        gotcha:
+          "Complete means every working day has something in every period from 1 to that class's own last period, so a five-period nursery and a ten-period XII can both be complete. It does not mean every period has a teacher — that is the separate \"without teacher\" count on the card.",
+      },
       {
         name: "Add or edit a period",
         steps: [
-          'Pick the class in "Select a class...".',
+          "Click a class in the list (or, once one is open, switch with the class dropdown).",
           'Click any cell in the grid (an empty one shows a "+").',
           "Set Day, Period, Subject, Teacher, Start Time, End Time and Room.",
           'Click "Add" or "Update".',
@@ -1754,14 +2059,13 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
           "The grid shows one line per group. Deleting a group leaves the others alone; delete the first one and the next in line becomes the period's main group.",
       },
       {
-        name: "Print the class timetable",
+        name: "Download the class timetable",
         steps: [
-          'Pick the class in "Select a class...".',
-          'Click "Print".',
+          "Click the download icon on the class's card in the list, or open the class and click \"Download PDF\".",
         ],
         needs: "A class with periods on it — an empty timetable prints a sheet that says so.",
         gotcha:
-          "The PDF opens in a new tab. It shows every parallel group, one line per group, so a Games period names all three coaches — which is the whole reason it is worth printing rather than screenshotting.",
+          "The PDF downloads, ready to print. It shows every parallel group, one line per group, so a Games period names all three coaches — which is the whole reason it is worth printing rather than screenshotting.",
       },
       {
         name: "Let one teacher take several classes at once",
@@ -1812,6 +2116,16 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
         ],
         gotcha:
           'Personal columns are withheld unless you tick "Include PII" first. If a turn ran more than one report, chips above the table let you switch between them.',
+      },
+      {
+        name: "Wait for a long answer",
+        steps: [
+          "Watch the panel under your question. It ticks off each step, with a clock for the whole answer and for the step it is on.",
+          "Switch tabs or open another chat if you like. The answer keeps going, and a spinner marks its chat in the list on the left.",
+          'Press "Stop" to cancel it.',
+        ],
+        gotcha:
+          'A chat opened while its answer is still being written says "Still working on this answer" and fills in by itself once the answer is saved.',
       },
       {
         name: "Come back to an earlier question",
@@ -2069,7 +2383,7 @@ export const SCREEN_GUIDES: ScreenGuide[] = [
         name: "Find a student",
         steps: [
           "Pick a class.",
-          'Type into "Search by name...".',
+          'Type a name into "Search students…".',
         ],
         gotcha:
           "Read-only, and limited to roll, name, email and phone. Nothing about fees, attendance or results is shown here.",
@@ -2196,6 +2510,7 @@ export const WORKFLOWS: Workflow[] = [
       {
         path: "/teacher/results",
         what: "Teachers enter marks for their class and subject.",
+        why: "The office can enter or correct any student's marks under Exams → Student Marks.",
       },
       {
         path: "/exams/publish",
@@ -2294,7 +2609,7 @@ export const WORKFLOWS: Workflow[] = [
     ],
     pitfalls: [
       "A transport line only appears on Record Payment if the student has a stop assigned AND that stop carries a fee for this year.",
-      'Dues are counted as of today — "Due Till Date" and "Annual Fee" are deliberately different numbers.',
+      'Dues are counted as of today — "Due Till Date" is what is owed now, "Total Due" is what is owed for the whole session.',
     ],
   },
   {
@@ -2318,7 +2633,7 @@ export const WORKFLOWS: Workflow[] = [
       {
         path: "/transport/assignments",
         what:
-          'Open the student, tick "Uses school transport", pick the stop and bus, and set the direction.',
+          'Open the student, turn on "Uses school transport", pick the stop and bus, and set the direction.',
       },
     ],
     pitfalls: [
@@ -2397,7 +2712,7 @@ export const WORKFLOWS: Workflow[] = [
     steps: [
       {
         path: "/exams/publish",
-        what: "Exam marks and report cards: Stage 1 · Online Publish for that class and exam.",
+        what: 'Exam marks and report cards: "1 · Show to parents online" for that class and exam.',
       },
       {
         path: "/teacher/class-tests",

@@ -1,0 +1,14 @@
+/* Shared motion, imported by all three apps' globals.css.
+   Everything here is CSS so the ERP and CMS do not ship an animation library
+   for it, and so each app's global prefers-reduced-motion rule covers it. */
+
+@theme {
+  --ease-glide: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-squash: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --animate-progress-sweep: progress-sweep 1.2s ease-in-out infinite;
+
+  @keyframes progress-sweep {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(300%); }
+  }
+}

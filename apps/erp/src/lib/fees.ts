@@ -5,6 +5,8 @@ import type {
   FeeStudentType,
   TransportDirection,
   TransportFeeLine,
+  TransportMonthFee,
+  TransportPeriod,
 } from "@nkps/shared/types";
 
 export const FEE_FREQ_MULTIPLIER: Record<string, number> = {
@@ -14,9 +16,17 @@ export const FEE_FREQ_MULTIPLIER: Record<string, number> = {
   one_time: 1,
 };
 
-type Annualizable = { amount: number | string; frequency: string };
+type Annualizable = {
+  amount: number | string;
+  frequency: string;
+  /** A bus fee priced month by month from the transport history. */
+  month_fees?: TransportMonthFee[] | null;
+};
 
 export function annualizedAmount(fs: Annualizable): number {
+  if (fs.month_fees) {
+    return fs.month_fees.reduce((sum, m) => sum + Number(m.amount), 0);
+  }
   const mult = FEE_FREQ_MULTIPLIER[fs.frequency] ?? 1;
   return Number(fs.amount) * mult;
 }
@@ -55,11 +65,40 @@ function wholeMonthsBetween(from: string, to: string): number {
 //   • no anchor at all    — billed in full. An undated fee has no schedule to
 //                          defer it by, and under-reporting a real debt is the
 //                          worse error.
-export function amountBilledToDate(
-  fs: { amount: number | string; frequency: string; due_date?: string | null },
+/**
+ * How many months of a bus fee priced month by month have fallen due — the
+ * same count amountBilledToDate charges a uniform monthly fee for, so the two
+ * paths bill the same months.
+ */
+export function billedMonthCount(
+  fs: { frequency: string; due_date?: string | null; month_fees?: TransportMonthFee[] | null },
   today: string,
   yearStartDate?: string | null
 ): number {
+  const anchor = (fs.due_date ?? yearStartDate ?? "").slice(0, 10);
+  const cap = fs.month_fees ? fs.month_fees.length : FEE_FREQ_MULTIPLIER[fs.frequency] ?? 12;
+  if (!anchor) return cap;
+  if (anchor > today.slice(0, 10)) return 0;
+  const elapsed = wholeMonthsBetween(anchor, today) + 1;
+  return Math.min(Math.max(elapsed, 0), cap);
+}
+
+export function amountBilledToDate(
+  fs: {
+    amount: number | string;
+    frequency: string;
+    due_date?: string | null;
+    month_fees?: TransportMonthFee[] | null;
+  },
+  today: string,
+  yearStartDate?: string | null
+): number {
+  // A bus fee priced month by month: the months that have fallen due, each
+  // at the arrangement in force that month.
+  if (fs.month_fees) {
+    const n = billedMonthCount(fs, today, yearStartDate);
+    return fs.month_fees.slice(0, n).reduce((sum, m) => sum + Number(m.amount), 0);
+  }
   const amount = Number(fs.amount);
   if (!Number.isFinite(amount)) return 0;
   const step = FEE_FREQ_STEP_MONTHS[fs.frequency];
@@ -205,9 +244,409 @@ export function feeLineLabel(line: {
   return name ? `${line.fee_type} — ${name}` : line.fee_type;
 }
 
+const MONTH_NAMES = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+];
+
+// `fee_payments.month` holds three shapes, depending on where the row came
+// from: "2026-04" from the record-payment form's month picker (transport,
+// waivers), "April, 2026" copied from a schedule row's month_label, and "APR"
+// from a day-book import, which carries no year. The first is the one a
+// person can't read at a glance, so it becomes "April 2026"; the others are
+// already words and pass through as written.
+export function formatFeeMonth(month: string | null | undefined): string | null {
+  const raw = month?.trim();
+  if (!raw) return null;
+  const iso = /^(\d{4})-(\d{2})$/.exec(raw);
+  if (iso) {
+    const name = MONTH_NAMES[Number(iso[2]) - 1];
+    if (name) return `${name} ${iso[1]}`;
+  }
+  return raw;
+}
+
+// Chronological sort key ("YYYY-MM") for the same column, so a sort puts
+// March 2027 after April 2026 rather than alphabetically before it. A value
+// with no year to place it ("APR") sorts after the dated ones, by its text.
+export function feeMonthSortKey(month: string | null | undefined): string | null {
+  const raw = month?.trim();
+  if (!raw) return null;
+  if (/^\d{4}-\d{2}$/.test(raw)) return raw;
+  const named = /^([A-Za-z]+)[\s,]+(\d{4})$/.exec(raw);
+  if (named) {
+    const word = named[1].toLowerCase();
+    const idx = MONTH_NAMES.findIndex((m) =>
+      m.toLowerCase().startsWith(word.slice(0, 3))
+    );
+    if (idx >= 0 && word.length >= 3) {
+      return `${named[2]}-${String(idx + 1).padStart(2, "0")}`;
+    }
+  }
+  return `~${raw.toLowerCase()}`;
+}
+
+// ---------------------------------------------------------------------------
+// Transport months — several bus months in one payment (migration 139)
+// ---------------------------------------------------------------------------
+
+/** Every month of the session as YYYY-MM, from its start date to its end date. */
+const MONTH_ABBREVIATIONS = MONTH_NAMES.map((m) => m.slice(0, 3).toLowerCase());
+
+/**
+ * A payment's month as the session month (YYYY-MM) it belongs to, or null
+ * when it can't be placed. Reads every shape fee_payments.month holds —
+ * "2026-04", "April, 2026", and a yearless "APR"/"April", which is placed in
+ * the session because a session's twelve months name each calendar month
+ * once.
+ */
+export function sessionMonthOf(
+  month: string | null | undefined,
+  sessionMonthList: string[]
+): string | null {
+  const key = feeMonthSortKey(month);
+  if (!key) return null;
+  if (!key.startsWith("~")) return key;
+  const word = key.slice(1).replace(/[^a-z]/g, "").slice(0, 3);
+  const idx = MONTH_ABBREVIATIONS.indexOf(word);
+  if (idx < 0) return null;
+  const mm = String(idx + 1).padStart(2, "0");
+  const matches = sessionMonthList.filter((m) => m.slice(5, 7) === mm);
+  return matches.length === 1 ? matches[0] : null;
+}
+
+/**
+ * The first session month a student can be charged a bus fee for (YYYY-MM),
+ * or null when the whole session is chargeable.
+ *
+ * A student admitted during the session was not on the bus before they
+ * joined the school. The arrangement on their enrollment carries no start
+ * date of its own, so without this it reads as in force from the session's
+ * first day: a child admitted on 16 June was billed the bus for April and
+ * May, and the dues register listed those two months as arrears against a
+ * family that had paid every fee it owed. The admission month itself is
+ * charged in full, the same rule a change of stop follows.
+ *
+ * Null for an admission before the session (a returning student), one dated
+ * after it, or one that is missing: all three bill the session as before.
+ */
+export function transportStartMonth(
+  admissionDate: string | null | undefined,
+  sessionMonthList: string[]
+): string | null {
+  const month = admissionDate?.slice(0, 7);
+  if (!month || sessionMonthList.length === 0) return null;
+  if (month <= sessionMonthList[0]) return null;
+  return sessionMonthList.includes(month) ? month : null;
+}
+
+/**
+ * The bus fee month by month from a student's transport history (migration
+ * 140). Each month is priced at the arrangement in force in it — a change
+ * takes effect from the month it falls in, as the school chose — and is 0 in
+ * a month off the bus. Null when there is no history, or a stop's fee is not
+ * monthly: the caller then bills the current arrangement every month, as
+ * before.
+ */
+export function transportMonthFees(opts: {
+  periods: TransportPeriod[] | null | undefined;
+  sessionMonthList: string[];
+  stopFees: StopFeeLookup[];
+  /** The student's admission date; no month before it is charged. */
+  admissionDate?: string | null;
+}): TransportMonthFee[] | null {
+  const startMonth = transportStartMonth(opts.admissionDate, opts.sessionMonthList);
+  const periods = [...(opts.periods ?? [])].sort((a, b) =>
+    a.effective_from.localeCompare(b.effective_from)
+  );
+  if (periods.length === 0 || opts.sessionMonthList.length === 0) return null;
+  const out: TransportMonthFee[] = [];
+  for (const month of opts.sessionMonthList) {
+    let inForce = periods[0];
+    for (const p of periods) {
+      if (p.effective_from.slice(0, 7) <= month) inForce = p;
+    }
+    if (
+      !inForce.has_transport ||
+      !inForce.bus_stop_id ||
+      (startMonth && month < startMonth)
+    ) {
+      out.push({ month, amount: 0, bus_stop_id: null });
+      continue;
+    }
+    const fee = opts.stopFees.find(
+      (f) => f.bus_stop_id === inForce.bus_stop_id && f.is_active
+    );
+    if (fee && fee.frequency !== "monthly") return null;
+    // A month the bus does not run is on the bus (the stop is kept, so the
+    // arrangement reads correctly) but costs nothing.
+    if (!isTransportBillableMonth(month)) {
+      out.push({ month, amount: 0, bus_stop_id: inForce.bus_stop_id });
+      continue;
+    }
+    const oneSide =
+      inForce.transport_direction !== "both" && inForce.transport_fee_override != null;
+    const amount = oneSide
+      ? Number(inForce.transport_fee_override)
+      : fee
+        ? Number(fee.amount)
+        : 0;
+    out.push({ month, amount, bus_stop_id: inForce.bus_stop_id });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Months the bus does not run — no bus fee is charged for them
+// ---------------------------------------------------------------------------
+
+/**
+ * Calendar months (1–12) in which the school charges no bus fee. The bus runs
+ * eleven months a year: it does not run in June, the summer break, so the
+ * annual bus fee is eleven monthly charges, not twelve. The fee office asked
+ * for June to be taken out of the bus fee entirely — not shown as a month to
+ * pay, not counted in what is owed, not payable in advance.
+ */
+export const TRANSPORT_FREE_MONTHS: ReadonlySet<number> = new Set([6]);
+
+/** Whether a bus fee is charged for this session month (YYYY-MM). */
+export function isTransportBillableMonth(month: string): boolean {
+  const mm = Number(month.slice(5, 7));
+  return Number.isFinite(mm) && !TRANSPORT_FREE_MONTHS.has(mm);
+}
+
+/** The session's months with the no-charge months taken out. */
+export function transportBillableMonths(sessionMonthList: string[]): string[] {
+  return sessionMonthList.filter(isTransportBillableMonth);
+}
+
+export function sessionMonths(startDate: string, endDate: string): string[] {
+  const [sy, sm] = startDate.slice(0, 7).split("-").map(Number);
+  const [ey, em] = endDate.slice(0, 7).split("-").map(Number);
+  if (!sy || !sm || !ey || !em) return [];
+  const out: string[] = [];
+  let y = sy;
+  let m = sm;
+  while (y < ey || (y === ey && m <= em)) {
+    out.push(`${y}-${String(m).padStart(2, "0")}`);
+    m += 1;
+    if (m > 12) {
+      m = 1;
+      y += 1;
+    }
+    if (out.length > 24) break; // a runaway range is a bad session, not a long one
+  }
+  return out;
+}
+
+export type TransportMonthState = "paid" | "part" | "due" | "upcoming" | "off" | "free";
+
+export interface TransportMonthStatus {
+  /** YYYY-MM */
+  month: string;
+  fee: number;
+  settled: number;
+  remaining: number;
+  /**
+   * "off": not on the bus that month, so nothing is charged. "free": the bus
+   * does not run that month (June), so nothing is charged whoever is on it —
+   * the screens leave these months out of the month strip and the picker.
+   */
+  state: TransportMonthState;
+  /** The stop the month is priced at; null when off the bus. */
+  bus_stop_id: string | null;
+}
+
+/**
+ * Each session month of a bus fee, with what has been settled against it.
+ * Every bus payment counts toward the month it names, whichever stop it was
+ * taken at — a payment made before a change of stop still covers its month.
+ * A payment with no month at all can't be placed; it still counts in the
+ * dues total.
+ */
+export function transportMonthLedger(opts: {
+  months: string[];
+  /** The monthly fee when there is no month-by-month pricing. */
+  fee: number;
+  /** The fee month by month (TransportFeeLine.month_fees), when known. */
+  monthFees?: TransportMonthFee[] | null;
+  /** The stop a uniform fee is charged at. */
+  busStopId?: string | null;
+  payments: Array<{
+    bus_stop_id?: string | null;
+    month?: string | null;
+    status: string;
+    amount_paid: number | string;
+    refund_amount?: number | string | null;
+    waiver_amount?: number | string | null;
+  }>;
+  /** YYYY-MM-DD */
+  today: string;
+}): TransportMonthStatus[] {
+  const settledByMonth = new Map<string, number>();
+  for (const p of opts.payments) {
+    if (!p.bus_stop_id) continue;
+    if (!["paid", "partial", "refunded"].includes(p.status)) continue;
+    const key = sessionMonthOf(p.month, opts.months);
+    if (!key) continue;
+    settledByMonth.set(key, (settledByMonth.get(key) ?? 0) + settledAmount({
+      fee_structure_id: null,
+      amount_paid: p.amount_paid,
+      refund_amount: p.refund_amount,
+      waiver_amount: p.waiver_amount,
+    }));
+  }
+  const thisMonth = opts.today.slice(0, 7);
+  return opts.months.map((month) => {
+    const priced = opts.monthFees?.find((m) => m.month === month);
+    const billable = isTransportBillableMonth(month);
+    const fee = !billable ? 0 : priced ? Number(priced.amount) : opts.fee;
+    const stop = priced ? priced.bus_stop_id : opts.busStopId ?? null;
+    const settled = Math.round((settledByMonth.get(month) ?? 0) * 100) / 100;
+    const remaining = Math.max(0, Math.round((fee - settled) * 100) / 100);
+    const state: TransportMonthState =
+      !billable
+        ? "free"
+        : fee <= 0.005
+        ? "off"
+        : remaining <= 0.005
+          ? "paid"
+          : settled > 0
+            ? "part"
+            : month <= thisMonth
+              ? "due"
+              : "upcoming";
+    return { month, fee, settled, remaining, state, bus_stop_id: stop };
+  });
+}
+
+export type CollectionAllocation =
+  | { ok: true; slices: Array<{ key: string; amount: number; full: boolean }> }
+  | { ok: false; error: string };
+
+/**
+ * Split one payment across everything ticked for it — tuition instalments,
+ * bus months, any mix — oldest due first, which is what a fee counter does.
+ * Every item but the last-due one must be paid in full; that one may be
+ * part-paid. The form previews with this and the payments route enforces it,
+ * so the two can never disagree.
+ */
+export function allocateOldestFirst(
+  amount: number,
+  items: Array<{ key: string; label: string; due: string; remaining: number }>,
+  noun: { one: string; many: string } = { one: "item", many: "items" }
+): CollectionAllocation {
+  if (items.length === 0) {
+    return { ok: false, error: `Tick what this payment is for.` };
+  }
+  const sorted = [...items].sort(
+    (a, b) => a.due.localeCompare(b.due) || a.key.localeCompare(b.key)
+  );
+  const paid = sorted.find((m) => m.remaining <= 0.005);
+  if (paid) {
+    return { ok: false, error: `${paid.label} is already paid. Untick it.` };
+  }
+  const total = Math.round(sorted.reduce((s, m) => s + m.remaining, 0) * 100) / 100;
+  if (amount > total + 0.005) {
+    return {
+      ok: false,
+      error: `₹${amount} is more than the ${sorted.length} ${
+        sorted.length === 1 ? noun.one : noun.many
+      } ticked still owe (₹${total}). Tick another, or reduce the amount.`,
+    };
+  }
+  const slices: Array<{ key: string; amount: number; full: boolean }> = [];
+  let left = Math.round(amount * 100) / 100;
+  for (const [i, m] of sorted.entries()) {
+    const take = Math.round(Math.min(m.remaining, left) * 100) / 100;
+    if (take <= 0) {
+      const needed =
+        Math.round(sorted.slice(0, i).reduce((s, x) => s + x.remaining, 0) * 100) / 100;
+      return {
+        ok: false,
+        error: `₹${amount} doesn't reach ${m.label}. Untick it, or take more than ₹${needed}.`,
+      };
+    }
+    slices.push({ key: m.key, amount: take, full: take >= m.remaining - 0.005 });
+    left = Math.round((left - take) * 100) / 100;
+  }
+  return { ok: true, slices };
+}
+
+export type MonthAllocation =
+  | { ok: true; slices: Array<{ month: string; amount: number; full: boolean }> }
+  | { ok: false; error: string };
+
+/** allocateOldestFirst for bus months alone. */
+export function allocateAcrossMonths(
+  amount: number,
+  months: Array<{ month: string; remaining: number }>
+): MonthAllocation {
+  if (months.length === 0) {
+    return { ok: false, error: "Pick the month(s) this bus fee is for." };
+  }
+  const result = allocateOldestFirst(
+    amount,
+    months.map((m) => ({
+      key: m.month,
+      label: formatFeeMonth(m.month) ?? m.month,
+      due: `${m.month}-01`,
+      remaining: m.remaining,
+    })),
+    { one: "month", many: "months" }
+  );
+  if (!result.ok) return result;
+  return {
+    ok: true,
+    slices: result.slices.map((sl) => ({ month: sl.key, amount: sl.amount, full: sl.full })),
+  };
+}
+
+/** "April – June 2026", "April, May and July 2026", "December 2026 – January 2027". */
+export function formatMonthSpan(months: string[]): string {
+  const sorted = [...new Set(months)].sort();
+  if (sorted.length === 0) return "";
+  if (sorted.length === 1) return formatFeeMonth(sorted[0]) ?? sorted[0];
+  const idx = (m: string) => {
+    const [y, mo] = m.split("-").map(Number);
+    return y * 12 + mo;
+  };
+  const consecutive = sorted.every((m, i) => i === 0 || idx(m) === idx(sorted[i - 1]) + 1);
+  const name = (m: string) => MONTH_NAMES[Number(m.slice(5, 7)) - 1] ?? m;
+  const sameYear = sorted[0].slice(0, 4) === sorted[sorted.length - 1].slice(0, 4);
+  if (consecutive) {
+    return sameYear
+      ? `${name(sorted[0])} – ${name(sorted[sorted.length - 1])} ${sorted[0].slice(0, 4)}`
+      : `${formatFeeMonth(sorted[0])} – ${formatFeeMonth(sorted[sorted.length - 1])}`;
+  }
+  if (sameYear) {
+    const names = sorted.map(name);
+    return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]} ${sorted[0].slice(0, 4)}`;
+  }
+  return sorted.map((m) => formatFeeMonth(m)).join(", ");
+}
+
 // The date a late fee starts accruing from. Schedules set an explicit grace
 // date (due 01/04 → late fee from 12/04); rows without one fall back to the
 // due date, which is how every pre-085 structure behaved.
+// A discount is stored as a waiver row: amount_paid 0 by schema, the value in
+// waiver_amount. A history that prints amount_paid shows every discount as
+// ₹0 — which is how applied discounts came to be filed a second time.
+export function isDiscountPayment(p: { payment_method?: string | null }): boolean {
+  return p.payment_method === "waiver";
+}
+
+/** The figure a payment-history row shows: a discount's value, or the cash received. */
+export function paymentDisplayAmount(p: {
+  payment_method?: string | null;
+  amount_paid: number | string | null;
+  waiver_amount?: number | string | null;
+}): number {
+  return isDiscountPayment(p)
+    ? Number(p.waiver_amount ?? 0)
+    : Number(p.amount_paid ?? 0);
+}
+
 export function lateFeeAnchorDate(fs: {
   due_date: string | null;
   late_fee_start_date?: string | null;
@@ -270,8 +709,49 @@ export function resolveTransportLine(opts: {
   direction: TransportDirection;
   feeOverride: number | null;
   stopFees: StopFeeLookup[];
+  /** The student's transport history (migration 140). */
+  transportPeriods?: TransportPeriod[] | null;
+  /** The session's months, for pricing the history month by month. */
+  sessionMonthList?: string[];
+  /**
+   * The student's admission date. A student admitted during the session is
+   * charged the bus from their admission month, not from April.
+   */
+  admissionDate?: string | null;
 }): TransportFeeLine | null {
   const { hasTransport, busStopId, direction, feeOverride, stopFees } = opts;
+
+  // With a transport history, the line covers every month the student was on
+  // the bus — so a student taken off it in October is still billed April to
+  // September, and one who moved stop is billed each month at the stop they
+  // were on.
+  const monthFees = transportMonthFees({
+    periods: opts.transportPeriods,
+    sessionMonthList: opts.sessionMonthList ?? [],
+    stopFees,
+    admissionDate: opts.admissionDate,
+  });
+  if (monthFees) {
+    if (!monthFees.some((m) => m.amount > 0)) return null;
+    const lastStop = [...monthFees].reverse().find((m) => m.bus_stop_id)?.bus_stop_id ?? null;
+    const stopId = hasTransport && busStopId ? busStopId : lastStop;
+    const fee = stopFees.find((f) => f.bus_stop_id === stopId && f.is_active);
+    const isOneSide = hasTransport && direction !== "both";
+    const lastBilled = [...monthFees].reverse().find((m) => m.amount > 0)?.amount ?? 0;
+    const amount =
+      hasTransport && busStopId
+        ? isOneSide && feeOverride != null
+          ? Number(feeOverride)
+          : Number(fee?.amount ?? lastBilled)
+        : lastBilled;
+    return {
+      ...transportLineShape(stopId ?? "", fee?.stop_name ?? "", direction),
+      amount,
+      frequency: "monthly",
+      month_fees: monthFees,
+    };
+  }
+
   if (!hasTransport || !busStopId) return null;
   const fee = stopFees.find((f) => f.bus_stop_id === busStopId && f.is_active);
   if (!fee) return null;
@@ -280,12 +760,45 @@ export function resolveTransportLine(opts: {
   const amount =
     isOneSide && feeOverride != null ? Number(feeOverride) : Number(fee.amount);
 
+  // No history, but a monthly fee is still priced month by month: the current
+  // arrangement every month the bus runs, and nothing for a month it does not
+  // (June). That is what makes the year eleven charges rather than twelve on
+  // every screen — the annual figure, what has fallen due, the quarter rows
+  // and the month strip all read the same list.
+  const months = opts.sessionMonthList ?? [];
+  const startMonth = transportStartMonth(opts.admissionDate, months);
+  const monthFeesFlat =
+    fee.frequency === "monthly" && months.length > 0
+      ? months.map<TransportMonthFee>((month) =>
+          // Before the student joined the school: not on the bus, so the
+          // month carries no stop and shows as "off", not as a month to pay.
+          startMonth && month < startMonth
+            ? { month, amount: 0, bus_stop_id: null }
+            : {
+                month,
+                amount: isTransportBillableMonth(month) ? amount : 0,
+                bus_stop_id: fee.bus_stop_id,
+              }
+        )
+      : null;
+
   return {
-    kind: "transport_stop",
-    id: fee.bus_stop_id,
-    fee_type: "Transport",
+    ...transportLineShape(fee.bus_stop_id, fee.stop_name, direction),
     amount,
     frequency: fee.frequency as FeeFrequency,
+    month_fees: monthFeesFlat,
+  };
+}
+
+function transportLineShape(
+  stopId: string,
+  stopName: string,
+  direction: TransportDirection
+): Omit<TransportFeeLine, "amount" | "frequency" | "month_fees"> {
+  return {
+    kind: "transport_stop",
+    id: stopId,
+    fee_type: "Transport",
     due_date: null,
     late_fee_percent: 0,
     late_fee_fixed_amount: 0,
@@ -297,7 +810,7 @@ export function resolveTransportLine(opts: {
     instalment_name: null,
     month_label: null,
     student_type: "both",
-    stop_name: fee.stop_name,
+    stop_name: stopName,
     direction,
   };
 }
@@ -314,6 +827,12 @@ export function resolveEffectiveFeeLines(opts: {
   direction: TransportDirection;
   feeOverride: number | null;
   stopFees: StopFeeLookup[];
+  /** The student's transport history (migration 140), if any. */
+  transportPeriods?: TransportPeriod[] | null;
+  /** The session's months, needed with transportPeriods. */
+  sessionMonthList?: string[];
+  /** The student's admission date: the bus is charged from that month on. */
+  admissionDate?: string | null;
 }): EffectiveFeeLine[] {
   const academic = resolveEffectiveFeeStructures(opts.structures, {
     studentStreamId: opts.studentStreamId,
@@ -392,6 +911,12 @@ export function effectiveBillingDate(
 // amount_paid 0 by schema and carry their value in waiver_amount.
 export type DuesPaymentRow = {
   fee_structure_id: string | null;
+  /**
+   * Set on a bus fee receipt. It is what tells the bus fee's money from the
+   * school fee's, so every read that feeds the dues maths must select it: a
+   * bus receipt read without it counts toward the school fee instead.
+   */
+  bus_stop_id?: string | null;
   amount_paid: number | string;
   waiver_amount?: number | string | null;
   refund_amount?: number | string | null;
@@ -405,6 +930,31 @@ export function settledAmount(p: DuesPaymentRow): number {
     Math.max(0, Number(p.amount_paid) - Number(p.refund_amount ?? 0)) +
     Number(p.waiver_amount ?? 0)
   );
+}
+
+/** Whether a receipt is for the bus fee rather than the school fee. */
+export function isTransportPayment(p: { bus_stop_id?: string | null }): boolean {
+  return Boolean(p.bus_stop_id);
+}
+
+/**
+ * One fee head's position — the school fee (every schedule line) or the bus
+ * fee. Each row of figures reads as a sum on its own:
+ * `billedToDate − paid − discount = due`, floored at 0.
+ */
+export interface HeadPosition {
+  /** Whole-session amount (to the leaving date, for a leaver). */
+  expected: number;
+  /** What has fallen due so far. */
+  billedToDate: number;
+  /** Money received, net of refunds. Discounts are not in it. */
+  paid: number;
+  /** Discounts (waivers) recorded against this head. */
+  discount: number;
+  /** Owed today on this head. */
+  due: number;
+  /** Still owed for the whole session, later instalments included. */
+  outstanding: number;
 }
 
 export interface DuesBreakdown {
@@ -421,8 +971,17 @@ export interface DuesBreakdown {
   paid: number;
   /** Surcharge on overdue, individually-unsettled lines. Zero once cleared. */
   lateFee: number;
-  /** What is owed today: `billedToDate - paid`, floored at 0, plus lateFee. */
+  /**
+   * What is owed today: the school fee's due plus the bus fee's due, plus
+   * lateFee. The two heads are settled separately — see computeDuesBreakdown.
+   */
   dues: number;
+  /** The school fee on its own: every schedule line. */
+  school: HeadPosition;
+  /** The bus fee on its own. All zero for a student not on the bus. */
+  transport: HeadPosition;
+  /** Still owed for the whole session, both heads, plus lateFee. */
+  totalOutstanding: number;
 }
 
 /**
@@ -473,13 +1032,44 @@ export function computeDuesBreakdown(opts: {
   // the rest of the session — so their "expected" is that same figure rather
   // than the annualised total, and the register stops reporting a year's fees
   // against a child who attended one quarter of it.
-  const expected = billingCutoff
-    ? lines.reduce((sum, l) => sum + amountBilledToDate(l, asOf, yearStartDate), 0)
-    : lines.reduce((sum, l) => sum + annualizedAmount(l), 0);
-  const billedToDate = lines.reduce(
-    (sum, l) => sum + amountBilledToDate(l, asOf, yearStartDate),
-    0
-  );
+  //
+  // The school fee and the bus fee are priced and settled apart. A receipt
+  // says which it is for, and the office collects them as two fees: tuition
+  // paid ahead does not pay for the bus. Netting them in one pot let a
+  // full-year tuition discount hide eight unpaid bus months, and left the
+  // register with a "Transport Due" larger than the "Due Till Date" beside
+  // it. Within a head, money paid ahead still counts — a family that clears
+  // the year's tuition in April owes no tuition.
+  const position = (transport: boolean): HeadPosition => {
+    const own = lines.filter((l) => (l.kind === "transport_stop") === transport);
+    const billedToDate = own.reduce(
+      (sum, l) => sum + amountBilledToDate(l, asOf, yearStartDate),
+      0
+    );
+    const expected = billingCutoff
+      ? billedToDate
+      : own.reduce((sum, l) => sum + annualizedAmount(l), 0);
+    let cash = 0;
+    let discount = 0;
+    for (const p of payments) {
+      if (isTransportPayment(p) !== transport) continue;
+      cash += Math.max(0, Number(p.amount_paid) - Number(p.refund_amount ?? 0));
+      discount += Number(p.waiver_amount ?? 0);
+    }
+    const settled = cash + discount;
+    return {
+      expected,
+      billedToDate,
+      paid: cash,
+      discount,
+      due: Math.max(0, billedToDate - settled),
+      outstanding: Math.max(0, expected - settled),
+    };
+  };
+  const school = position(false);
+  const transport = position(true);
+  const expected = school.expected + transport.expected;
+  const billedToDate = school.billedToDate + transport.billedToDate;
   const paid = payments.reduce((sum, p) => sum + settledAmount(p), 0);
 
   // Net settled per fee structure, so the late-fee pass can ask "is THIS line
@@ -513,16 +1103,308 @@ export function computeDuesBreakdown(opts: {
 
   // Money paid ahead against a future instalment still counts as settled, so a
   // family that clears the year in April shows Nil rather than a phantom
-  // credit. The surcharge stops as soon as everything billed is covered.
-  const baseDues = Math.max(0, billedToDate - paid);
-  const effectiveLateFee = baseDues > 0 ? lateFee : 0;
+  // credit. The surcharge is a school-fee one (bus lines carry no late-fee
+  // rule), so it stops as soon as the school fee billed so far is covered.
+  const effectiveLateFee = school.due > 0 ? lateFee : 0;
 
   return {
     expected,
     billedToDate,
     paid,
     lateFee: effectiveLateFee,
-    dues: baseDues + effectiveLateFee,
+    dues: school.due + transport.due + effectiveLateFee,
+    school,
+    transport,
+    totalOutstanding: school.outstanding + transport.outstanding + effectiveLateFee,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Instalment-wise position — which quarter the money is owed against
+// ---------------------------------------------------------------------------
+//
+// computeDuesBreakdown() answers "how much does this student owe today" with
+// one number: everything billed to date, less everything settled. That is the
+// right headline, but it cannot say WHICH instalment is unpaid — money paid
+// ahead on the third instalment quietly covers an unpaid second one, and the
+// fee office reported it could no longer tell "the quarter against which the
+// amount is due". The ledger below splits the same money per instalment (and
+// per quarter of bus months), and is built so that its total is the
+// headline's total to the paisa:
+//
+//   dues = Σ dueNow − credit + lateFee
+//
+// where `credit` is the part of the money paid ahead (settled beyond what its
+// own row has billed) or fitting no row at all (a removed instalment, a bus
+// payment with no readable month) that covers another row OF THE SAME HEAD.
+// The school fee and the bus fee are settled apart, as in
+// computeDuesBreakdown: tuition paid ahead is never credit against the bus.
+
+export type Quarter = 1 | 2 | 3 | 4;
+
+/** Quarter of the session a date falls in: its first three months are Q1. */
+export function academicQuarterOf(date: string, yearStartDate: string): Quarter {
+  const [y, m] = date.slice(0, 7).split("-").map(Number);
+  const [sy, sm] = yearStartDate.slice(0, 7).split("-").map(Number);
+  const diff = (y - sy) * 12 + (m - sm);
+  return Math.min(4, Math.floor(Math.max(0, diff) / 3) + 1) as Quarter;
+}
+
+export type LedgerPayment = DuesPaymentRow & {
+  bus_stop_id?: string | null;
+  month?: string | null;
+  payment_method?: string | null;
+};
+
+export type InstalmentState = "paid" | "part" | "overdue" | "due" | "upcoming";
+
+export interface InstalmentPosition {
+  /** The line id, or `<stop id>:Q<n>` for a quarter of bus months. */
+  key: string;
+  kind: "fee_structure" | "transport";
+  /** The fee line, for its label (instalment name, stop). */
+  line: EffectiveFeeLine;
+  /** For a bus-fee quarter: the months it covers (YYYY-MM). */
+  months: string[] | null;
+  quarter: Quarter | null;
+  due_date: string | null;
+  /** Whole-session amount of this row — to the leaving date, for a leaver. */
+  amount: number;
+  /** The slice of `amount` that has fallen due. */
+  billed: number;
+  /** Cash received against this row, net of refunds. */
+  paid: number;
+  discount: number;
+  /** `amount − paid − discount`, floored at 0. */
+  outstanding: number;
+  /** `billed − paid − discount`, floored at 0: what is owed on it today. */
+  dueNow: number;
+  /** Settled beyond what has fallen due — money paid ahead. */
+  advance: number;
+  lateFee: number;
+  state: InstalmentState;
+}
+
+export interface InstalmentLedger {
+  rows: InstalmentPosition[];
+  /** Settled money that fits no row. Counts as credit. */
+  unallocated: number;
+  /** Σ dueNow by quarter, academic lines and bus fee kept apart. */
+  dueByQuarter: { academic: Record<Quarter, number>; transport: Record<Quarter, number> };
+  /** Σ outstanding (whole session) by quarter. */
+  outstandingByQuarter: { academic: Record<Quarter, number>; transport: Record<Quarter, number> };
+  /** Σ dueNow over every row. */
+  dueNowGross: number;
+  /**
+   * What nets the gross figure down to the headline: money paid ahead or
+   * unallocated that covers a due row of the same head.
+   */
+  credit: number;
+  /** Discounts recorded for the session, on any row or none. */
+  discount: number;
+  /** Equals computeDuesBreakdown().lateFee. */
+  lateFee: number;
+  /** Equals computeDuesBreakdown().dues. */
+  dues: number;
+}
+
+const r2 = (n: number) => Math.round(n * 100) / 100;
+const zeroQuarters = (): Record<Quarter, number> => ({ 1: 0, 2: 0, 3: 0, 4: 0 });
+
+function rowState(row: { outstanding: number; billed: number; paid: number; discount: number; lateFee: number }): InstalmentState {
+  if (row.outstanding <= 0.005) return "paid";
+  const settled = row.paid + row.discount;
+  if (row.billed <= 0.005) return settled > 0 ? "part" : "upcoming";
+  if (settled > 0.005) return "part";
+  return row.lateFee > 0 ? "overdue" : "due";
+}
+
+export function computeInstalmentLedger(opts: {
+  lines: EffectiveFeeLine[];
+  /** The session's receipts, as computeDuesBreakdown takes them. */
+  payments: LedgerPayment[];
+  today: string;
+  yearStartDate: string | null;
+  /** The session's months (sessionMonths()), for placing bus fees by month. */
+  sessionMonthList: string[];
+  billingCutoff?: string | null;
+}): InstalmentLedger {
+  const { lines, payments, today, yearStartDate, sessionMonthList } = opts;
+  const billingCutoff = opts.billingCutoff ?? null;
+  const asOf = effectiveBillingDate(today, billingCutoff);
+  const quarterOf = (d: string | null) =>
+    d && yearStartDate ? academicQuarterOf(d, yearStartDate) : null;
+  const used = new Set<number>();
+  const cash = (p: DuesPaymentRow) =>
+    Math.max(0, Number(p.amount_paid) - Number(p.refund_amount ?? 0));
+  const waived = (p: DuesPaymentRow) => Number(p.waiver_amount ?? 0);
+  const rows: InstalmentPosition[] = [];
+
+  for (const line of lines) {
+    const monthly = line.kind === "transport_stop" && line.frequency === "monthly";
+    if (!monthly) {
+      // An instalment — or a non-monthly bus fee, which bills as one row.
+      let paid = 0;
+      let discount = 0;
+      payments.forEach((p, i) => {
+        // Every bus payment belongs to the student's one bus-fee line,
+        // whichever stop it was taken at.
+        const match =
+          line.kind === "transport_stop"
+            ? Boolean(p.bus_stop_id)
+            : p.fee_structure_id === line.id;
+        if (!match) return;
+        used.add(i);
+        paid += cash(p);
+        discount += waived(p);
+      });
+      const billed = amountBilledToDate(line, asOf, yearStartDate);
+      const amount = billingCutoff ? billed : annualizedAmount(line);
+      const settled = paid + discount;
+      // The same per-line test computeDuesBreakdown applies.
+      const lateFee =
+        line.kind === "fee_structure" && settled < amount
+          ? computeLateFee(line, asOf)
+          : 0;
+      const row = {
+        amount: r2(amount),
+        billed: r2(billed),
+        paid: r2(paid),
+        discount: r2(discount),
+        outstanding: r2(Math.max(0, amount - settled)),
+        dueNow: r2(Math.max(0, billed - settled)),
+        advance: r2(Math.max(0, settled - billed)),
+        lateFee,
+      };
+      rows.push({
+        key: line.id,
+        kind: line.kind === "transport_stop" ? "transport" : "fee_structure",
+        line,
+        months: null,
+        quarter: quarterOf(line.due_date ?? yearStartDate),
+        due_date: line.due_date ?? null,
+        ...row,
+        state: rowState(row),
+      });
+      continue;
+    }
+
+    // A monthly bus fee, one row per quarter of months. Which months have
+    // fallen due is the count amountBilledToDate bills, so the billed total
+    // is exactly the headline's; each month is priced at its own fee when the
+    // line carries month-by-month pricing (migration 140).
+    const fee = Number(line.amount);
+    const monthFees = line.kind === "transport_stop" ? line.month_fees ?? null : null;
+    const feeOf = (m: string) =>
+      monthFees ? Number(monthFees.find((x) => x.month === m)?.amount ?? 0) : fee;
+    const billedCount = monthFees
+      ? billedMonthCount(line, asOf, yearStartDate)
+      : fee > 0
+        ? Math.round(amountBilledToDate(line, asOf, yearStartDate) / fee)
+        : 0;
+    const monthsInScope = billingCutoff
+      ? sessionMonthList.slice(0, billedCount)
+      : sessionMonthList;
+    const settledByMonth = new Map<string, { paid: number; discount: number }>();
+    payments.forEach((p, i) => {
+      // Any bus payment, whichever stop it was taken at, counts for its month.
+      if (!p.bus_stop_id) return;
+      const key = sessionMonthOf(p.month, sessionMonthList);
+      if (!key || !monthsInScope.includes(key)) return;
+      used.add(i);
+      const cur = settledByMonth.get(key) ?? { paid: 0, discount: 0 };
+      cur.paid += cash(p);
+      cur.discount += waived(p);
+      settledByMonth.set(key, cur);
+    });
+    const byQuarter = new Map<Quarter, string[]>();
+    for (const m of monthsInScope) {
+      const q = quarterOf(`${m}-01`) ?? 1;
+      byQuarter.set(q, [...(byQuarter.get(q) ?? []), m]);
+    }
+    for (const [q, months] of byQuarter) {
+      let paid = 0;
+      let discount = 0;
+      let billed = 0;
+      let amount = 0;
+      for (const m of months) {
+        const st = settledByMonth.get(m);
+        paid += st?.paid ?? 0;
+        discount += st?.discount ?? 0;
+        amount += feeOf(m);
+        if (sessionMonthList.indexOf(m) < billedCount) billed += feeOf(m);
+      }
+      // A quarter spent wholly off the bus, with nothing paid in it, is not a
+      // row at all.
+      if (amount <= 0.005 && paid + discount <= 0.005) continue;
+      // The row is labelled with the months it charges for: Q1 reads
+      // "April – May", not "April – June", because June is not charged. A
+      // payment that names June still settles into this row.
+      const chargedMonths = transportBillableMonths(months);
+      const settled = paid + discount;
+      const row = {
+        amount: r2(amount),
+        billed: r2(billed),
+        paid: r2(paid),
+        discount: r2(discount),
+        outstanding: r2(Math.max(0, amount - settled)),
+        dueNow: r2(Math.max(0, billed - settled)),
+        advance: r2(Math.max(0, settled - billed)),
+        lateFee: 0,
+      };
+      rows.push({
+        key: `${line.id}:Q${q}`,
+        kind: "transport",
+        line,
+        months: chargedMonths.length > 0 ? chargedMonths : months,
+        quarter: q,
+        due_date: `${months[0]}-01`,
+        ...row,
+        state: rowState(row),
+      });
+    }
+  }
+
+  let unallocated = 0;
+  let discount = 0;
+  const settledByHead = { academic: 0, transport: 0 };
+  payments.forEach((p, i) => {
+    const settled = cash(p) + waived(p);
+    settledByHead[isTransportPayment(p) ? "transport" : "academic"] += settled;
+    discount += waived(p);
+    if (!used.has(i)) unallocated += settled;
+  });
+
+  const dueByQuarter = { academic: zeroQuarters(), transport: zeroQuarters() };
+  const outstandingByQuarter = { academic: zeroQuarters(), transport: zeroQuarters() };
+  let dueNowGross = 0;
+  const billedByHead = { academic: 0, transport: 0 };
+  let lateFeeSum = 0;
+  for (const row of rows) {
+    const bucket = row.kind === "transport" ? "transport" : "academic";
+    const q = row.quarter ?? 1;
+    dueByQuarter[bucket][q] = r2(dueByQuarter[bucket][q] + row.dueNow);
+    outstandingByQuarter[bucket][q] = r2(outstandingByQuarter[bucket][q] + row.outstanding);
+    dueNowGross += row.dueNow;
+    billedByHead[bucket] += row.billed;
+    lateFeeSum += row.lateFee;
+  }
+  // The headline, from the same per-head aggregates computeDuesBreakdown uses.
+  const academicDue = Math.max(0, billedByHead.academic - settledByHead.academic);
+  const transportDue = Math.max(0, billedByHead.transport - settledByHead.transport);
+  const baseDues = academicDue + transportDue;
+  const lateFee = academicDue > 0 ? lateFeeSum : 0;
+
+  return {
+    rows,
+    unallocated: r2(unallocated),
+    dueByQuarter,
+    outstandingByQuarter,
+    dueNowGross: r2(dueNowGross),
+    credit: r2(Math.max(0, dueNowGross - baseDues)),
+    discount: r2(discount),
+    lateFee: r2(lateFee),
+    dues: r2(baseDues + lateFee),
   };
 }
 
@@ -606,9 +1488,14 @@ export function summariseFeeCollection(
     dueToDate += breakdown.billedToDate;
     dues += breakdown.dues;
     lateFee += breakdown.lateFee;
-    settled += Math.min(breakdown.paid, breakdown.billedToDate);
-    settledOfYear += Math.min(breakdown.paid, breakdown.expected);
-    advance += Math.max(0, breakdown.paid - breakdown.billedToDate);
+    // Settled is what has been billed less what is still owed on it, head by
+    // head — tuition paid ahead is an advance, not a settlement of the bus.
+    const settledToDate =
+      breakdown.billedToDate - (breakdown.dues - breakdown.lateFee);
+    settled += settledToDate;
+    settledOfYear +=
+      breakdown.expected - (breakdown.totalOutstanding - breakdown.lateFee);
+    advance += Math.max(0, breakdown.paid - settledToDate);
     // breakdown.paid is cash + waivers, both already net of refunds.
     collected += breakdown.paid - w;
     waived += w;

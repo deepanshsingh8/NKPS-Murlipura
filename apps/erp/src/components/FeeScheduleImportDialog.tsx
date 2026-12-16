@@ -10,6 +10,7 @@ import {
   DialogTrigger,
 } from "@nkps/shared/components/ui/dialog";
 import { Button } from "@nkps/shared/components/ui/button";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
 import { Label } from "@nkps/shared/components/ui/label";
 import { Badge } from "@nkps/shared/components/ui/badge";
 import {
@@ -24,7 +25,7 @@ import { createClient } from "@nkps/shared/lib/supabase/client";
 import { adminFetch } from "@nkps/shared/lib/admin-api";
 import { csvEscape } from "@nkps/shared/lib/utils";
 import { toast } from "sonner";
-import { Loader2, FileSpreadsheet, AlertCircle, CheckCircle2 } from "lucide-react";
+import { FileSpreadsheet, AlertCircle, CheckCircle2 } from "lucide-react";
 import { NativeSelect } from "@nkps/shared/components/ui/native-select";
 
 interface RowVerdict {
@@ -81,7 +82,11 @@ export function FeeScheduleImportDialog({
   const [preview, setPreview] = useState<Preview | null>(null);
   const [loading, setLoading] = useState(false);
   const [committing, setCommitting] = useState(false);
-  const [progress, setProgress] = useState<string | null>(null);
+  const [progress, setProgress] = useState<{
+    label: string;
+    done: number;
+    total: number;
+  } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -138,7 +143,7 @@ export function FeeScheduleImportDialog({
     try {
       for (const bucket of preview.buckets) {
         const label = `${bucket.class_name}${bucket.stream_name ? ` (${bucket.stream_name})` : ""}`;
-        setProgress(`Saving ${label} — ${done + 1} of ${preview.buckets.length}…`);
+        setProgress({ label, done, total: preview.buckets.length });
         const res = await adminFetch("/api/fees/schedule", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -288,10 +293,14 @@ export function FeeScheduleImportDialog({
           </div>
 
           {!preview && (
-            <Button onClick={handlePreview} disabled={!file || !academicYearId || loading}>
-              {loading && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+            <ProgressButton
+              onClick={handlePreview}
+              pending={loading}
+              pendingLabel="Checking file…"
+              disabled={!file || !academicYearId}
+            >
               Preview
-            </Button>
+            </ProgressButton>
           )}
 
           {preview && (
@@ -418,18 +427,26 @@ export function FeeScheduleImportDialog({
               </div>
 
               {progress && (
-                <p className="text-xs text-gray-500 dark:text-gray-400">{progress}</p>
+                <p className="text-xs text-gray-500 dark:text-gray-400">
+                  Saving {progress.label}…
+                </p>
               )}
 
               <div className="flex items-center gap-2">
-                <Button
+                <ProgressButton
                   onClick={handleCommit}
-                  disabled={committing || errors > 0 || preview.buckets.length === 0}
+                  pending={committing}
+                  progress={progress ? (progress.done / progress.total) * 100 : undefined}
+                  pendingLabel={
+                    progress
+                      ? `Saving ${progress.done + 1} of ${progress.total}…`
+                      : "Importing…"
+                  }
+                  disabled={errors > 0 || preview.buckets.length === 0}
                 >
-                  {committing && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
                   Import {preview.summary.buckets} class block
                   {preview.summary.buckets === 1 ? "" : "s"}
-                </Button>
+                </ProgressButton>
                 <Button variant="outline" onClick={reset} disabled={committing}>
                   Choose a different file
                 </Button>

@@ -75,7 +75,7 @@ export function SidebarProfileMenu({
       {open && (
         <div
           className={cn(
-            "absolute bottom-full mb-2 bg-navy-800 rounded-xl border border-white/10 shadow-xl overflow-hidden animate-in fade-in slide-in-from-bottom-2 duration-150",
+            "absolute bottom-full mb-2 bg-navy-800 rounded-xl border border-white/10 shadow-xl overflow-hidden origin-bottom-left animate-in fade-in zoom-in-90 duration-150",
             // w-60, not w-48: the theme control holds three labelled options
             // and "System" was being clipped in the narrower menu.
             collapsed ? "left-1 w-60" : "left-3 right-3"

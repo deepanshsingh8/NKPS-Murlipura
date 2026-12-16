@@ -4,6 +4,7 @@ import { promises as fs } from "fs";
 import path from "path";
 import { createClient } from "@nkps/shared/lib/supabase/server";
 import { createAdminClient } from "@nkps/shared/lib/supabase/admin";
+import { YEAR_ROSTER_STATUSES } from "@/lib/class-roster";
 import { canViewReportCard, getReportCardData } from "@/lib/report-card";
 import type { ReportCardExamGroup } from "@/lib/report-card";
 import { getStudentOutstandingDues, dueGateApplies } from "@/lib/student-dues";
@@ -85,8 +86,9 @@ export async function GET(request: Request) {
       if (dues.hasOutstanding) {
         return NextResponse.json(
           {
-            error: "Outstanding fee dues",
-            message: `Result download is locked until fees are cleared. Outstanding dues: ₹${dues.total.toLocaleString("en-IN")}.`,
+            // The sentence goes in `error`: that is the field the download
+            // helpers show, and "Outstanding fee dues" alone gave no amount.
+            error: `Result download is locked until fees are cleared. Outstanding dues: ₹${dues.total.toLocaleString("en-IN")}.`,
           },
           { status: 403 }
         );
@@ -302,6 +304,30 @@ export async function GET(request: Request) {
         .limit(1)
         .maybeSingle();
       if (yfRow?.snapshot) {
+        // Families: the same publish gate as the per-exam marksheet, for the
+        // whole year. The frozen copy holds every exam's marks, so one exam
+        // still unpublished is enough to hold it back.
+        if (!callerIsStaff) {
+          const yearResults = () =>
+            adminClient
+              .from("results")
+              .select("id, exam_types!inner(academic_year_id)", {
+                count: "exact",
+                head: true,
+              })
+              .eq("student_id", studentId)
+              .eq("exam_types.academic_year_id", yearId);
+          const [published, hidden] = await Promise.all([
+            yearResults().eq("is_published", true),
+            yearResults().eq("is_published", false),
+          ]);
+          if (published.error || hidden.error || !published.count || hidden.count) {
+            return NextResponse.json(
+              { error: "The final result for this year is not published yet." },
+              { status: 403 }
+            );
+          }
+        }
         const declared =
           (yfRow.schema_version as string | null) ??
           (yfRow.snapshot as { schema_version?: string }).schema_version ??
@@ -366,19 +392,19 @@ export async function GET(request: Request) {
       }
     }
 
-    // Resolve active enrollment for this (student, year). Missing enrollment
+    // Resolve the enrollment for this (student, year). Missing enrollment
     // = 404 since we can't locate the student's class for this year.
     const { data: enrollment } = await supabase
       .from("student_enrollments")
       .select("class_id")
       .eq("student_id", studentId)
       .eq("academic_year_id", yearId)
-      .eq("status", "active")
+      .in("status", YEAR_ROSTER_STATUSES)
       .maybeSingle();
 
     if (!enrollment?.class_id) {
       return NextResponse.json(
-        { error: "No active enrollment for this student in the given academic year" },
+        { error: "No enrollment for this student in the given academic year" },
         { status: 404 }
       );
     }

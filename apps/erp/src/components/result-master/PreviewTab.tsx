@@ -1,5 +1,6 @@
 "use client";
 
+import { YEAR_ROSTER_STATUSES } from "@/lib/class-roster";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { adminFetch } from "@nkps/shared/lib/admin-api";
@@ -19,6 +20,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@nkps/shared/components/ui/select";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import {
   AlertTriangle,
   Download,
@@ -31,6 +33,7 @@ import type {
   ResultMaster,
   ResultMasterSubject,
 } from "@nkps/shared/types";
+import { Bone } from "@/components/exams/Bones";
 
 // Shape used for the student picker dropdown. We fetch via student_enrollments
 // because the `students` table has no `current_class_id` column — class
@@ -114,7 +117,7 @@ export function PreviewTab({
         )
         .eq("class_id", classId)
         .eq("academic_year_id", academicYearId)
-        .eq("status", "active")
+        .in("status", YEAR_ROSTER_STATUSES)
         .order("roll_number", { ascending: true });
       if (cancelled) return;
       if (error) {
@@ -329,54 +332,52 @@ export function PreviewTab({
 
       {/* -------- Preview body -------- */}
       {selectedStudentId && (
-        <div className="space-y-6">
-          {previewLoading ? (
-            <Card className="bg-white dark:bg-card rounded-2xl">
-              <CardContent className="py-10 flex items-center justify-center">
-                <Loader2 className="h-5 w-5 animate-spin text-navy-900 dark:text-white" />
-              </CardContent>
-            </Card>
-          ) : previewError ? (
-            <Card className="bg-red-50 dark:bg-red-950/20 border-red-200 dark:border-red-800 rounded-2xl">
-              <CardContent className="py-6 flex items-start gap-3">
-                <AlertTriangle className="h-5 w-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-sm font-semibold text-red-900 dark:text-red-200">
-                    Preview failed
-                  </p>
-                  <p className="text-xs text-red-800 dark:text-red-300/90 mt-1">
-                    {previewError}
-                  </p>
-                </div>
-              </CardContent>
-            </Card>
-          ) : preview && preview.final_result === null ? (
-            // Already-gated: master exists AND main subjects configured, so a
-            // null here means the student has no published/entered results.
-            <Card className="bg-white dark:bg-card rounded-2xl">
-              <CardContent className="py-8 text-center space-y-1">
-                <p className="text-sm font-medium text-navy-900 dark:text-white">
-                  No results recorded
-                </p>
-                <p className="text-xs text-gray-500 dark:text-gray-400">
-                  {preview.student.full_name} has no results for{" "}
-                  {yearLabel || "this academic year"} yet. Enter marks under
-                  Exams → Results first.
-                </p>
-              </CardContent>
-            </Card>
-          ) : preview && preview.final_result ? (
-            <PreviewBody
-              finalResult={preview.final_result}
-              studentName={preview.student.full_name}
-              rollNumber={preview.student.roll_number}
-              admissionNo={selectedStudent?.admission_no ?? null}
-              classLabel={classLabel}
-              yearLabel={yearLabel}
-              previewPdfHref={previewPdfHref}
-            />
-          ) : null}
-        </div>
+        <SkeletonHandoff loading={previewLoading} skeleton={<PreviewBones />}>
+          {() => (
+            <div className="space-y-6">
+              {previewError ? (
+                <Card className="bg-red-50 dark:bg-red-950/20 border-red-200 dark:border-red-800 rounded-2xl">
+                  <CardContent className="py-6 flex items-start gap-3">
+                    <AlertTriangle className="h-5 w-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="text-sm font-semibold text-red-900 dark:text-red-200">
+                        Preview failed
+                      </p>
+                      <p className="text-xs text-red-800 dark:text-red-300/90 mt-1">
+                        {previewError}
+                      </p>
+                    </div>
+                  </CardContent>
+                </Card>
+              ) : preview && preview.final_result === null ? (
+                // Already-gated: master exists AND main subjects configured, so a
+                // null here means the student has no published/entered results.
+                <Card className="bg-white dark:bg-card rounded-2xl">
+                  <CardContent className="py-8 text-center space-y-1">
+                    <p className="text-sm font-medium text-navy-900 dark:text-white">
+                      No results recorded
+                    </p>
+                    <p className="text-xs text-gray-500 dark:text-gray-400">
+                      {preview.student.full_name} has no results for{" "}
+                      {yearLabel || "this academic year"} yet. Enter marks under
+                      Exams → Results first.
+                    </p>
+                  </CardContent>
+                </Card>
+              ) : preview && preview.final_result ? (
+                <PreviewBody
+                  finalResult={preview.final_result}
+                  studentName={preview.student.full_name}
+                  rollNumber={preview.student.roll_number}
+                  admissionNo={selectedStudent?.admission_no ?? null}
+                  classLabel={classLabel}
+                  yearLabel={yearLabel}
+                  previewPdfHref={previewPdfHref}
+                />
+              ) : null}
+            </div>
+          )}
+        </SkeletonHandoff>
       )}
     </div>
   );
@@ -709,5 +710,29 @@ function SubjectTable({
         )}
       </CardContent>
     </Card>
+  );
+}
+
+function PreviewBones() {
+  return (
+    <div className="space-y-6">
+      <Card className="bg-white dark:bg-card rounded-2xl">
+        <CardContent className="space-y-2 py-4">
+          <Bone className="h-6 w-48" />
+          <Bone className="h-3 w-64 max-w-full" />
+        </CardContent>
+      </Card>
+      <Card className="bg-white dark:bg-card rounded-2xl">
+        <CardContent className="space-y-3">
+          <Bone className="h-5 w-32" />
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+            {Array.from({ length: 4 }, (_, i) => (
+              <Bone key={i} className="h-12 rounded-lg" />
+            ))}
+          </div>
+          <Bone className="h-14 rounded-lg" />
+        </CardContent>
+      </Card>
+    </div>
   );
 }

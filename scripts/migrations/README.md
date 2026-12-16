@@ -61,7 +61,7 @@ The two `cross/` migrations only run on a full ERP+CMS deployment:
 ## Murlipura-local migrations — the 9xx band
 
 This repo is synced from upstream NKPS, which numbers globally and keeps
-climbing (126 at the September 2026 sync). Migrations that exist only here
+climbing (142 at the December 2026 sync). Migrations that exist only here
 take numbers from **900 up**, so an upstream sync never lands on one of ours:
 
 | # | File | What |
@@ -69,6 +69,7 @@ take numbers from **900 up**, so an upstream sync never lands on one of ours:
 | 901 | `cms/migration-901-prospectus-holiday-homework-storage.sql` | prospectus / holiday-homework buckets (was 087) |
 | 902 | `base/migration-902-temp-credentials.sql` | retrievable temporary passwords (was 086, then 088) |
 | 903 | `erp/migration-903-class-diary.sql` | Class Diary — homework, notices, fee reminders, photos |
+| 904 | `erp/migration-904-staff-student-read-murlipura-features.sql` | Prospectus / Holiday Homework grants do not open student records (overrides 130) |
 
 Older Murlipura-local files (`cms/059`–`062`) predate the band and keep their
 numbers. After a sync, apply the upstream files first, then any new 9xx file.

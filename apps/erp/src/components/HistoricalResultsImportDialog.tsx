@@ -27,7 +27,6 @@ import {
 } from "@nkps/shared/components/ui/table";
 import {
   Upload,
-  Loader2,
   CheckCircle2,
   AlertTriangle,
   History,
@@ -35,6 +34,7 @@ import {
 import { toast } from "sonner";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { NativeSelect } from "@nkps/shared/components/ui/native-select";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
 
 interface AcademicYear {
   id: string;
@@ -273,18 +273,17 @@ export function HistoricalResultsImportDialog({
                   {(file.size / 1024).toFixed(1)} KB
                 </p>
               </div>
-              <Button
+              <ProgressButton
+                pending={previewing}
+                pendingLabel="Checking…"
                 type="button"
                 size="sm"
                 onClick={() => runImport(true)}
                 disabled={previewing || committing || !academicYearId}
                 className="bg-navy-900 text-white hover:bg-navy-900/90"
               >
-                {previewing ? (
-                  <Loader2 className="h-4 w-4 animate-spin mr-2" />
-                ) : null}
                 Preview
-              </Button>
+              </ProgressButton>
             </div>
           )}
 
@@ -472,19 +471,17 @@ export function HistoricalResultsImportDialog({
           <DialogClose render={<Button type="button" variant="outline" />}>
             Close
           </DialogClose>
-          <Button
+          <ProgressButton
+            pending={committing}
+            pendingLabel="Importing…"
             type="button"
             onClick={() => runImport(false)}
             disabled={!canCommit || committing}
             className="bg-navy-900 text-white hover:bg-navy-900/90"
           >
-            {committing ? (
-              <Loader2 className="h-4 w-4 animate-spin mr-2" />
-            ) : (
-              <Upload className="h-4 w-4 mr-2" />
-            )}
+            <Upload className="h-4 w-4 mr-2" />
             Import {summary?.results_to_create ?? 0} marks
-          </Button>
+          </ProgressButton>
         </DialogFooter>
       </DialogContent>
     </Dialog>

@@ -98,7 +98,7 @@ export async function POST(request: Request) {
 
     // Revealing is cheap but it is the one call that emits a plaintext
     // credential, so it gets its own budget and its own audit trail.
-    const limit = rateLimit({
+    const limit = await rateLimit({
       name: "temp-password-reveal",
       key: user.id,
       max: 120,
@@ -201,7 +201,7 @@ export async function POST(request: Request) {
 
     // Issuing rewrites real credentials, so it is budgeted more tightly than
     // reveals — 10 calls of up to 100 users covers any realistic onboarding.
-    const limit = rateLimit({
+    const limit = await rateLimit({
       name: "temp-password-issue",
       key: user.id,
       max: 10,

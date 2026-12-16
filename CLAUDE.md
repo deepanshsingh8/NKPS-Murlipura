@@ -99,6 +99,21 @@ change must be mirrored into `supabase-schema.sql`.
 
 `MODULES.md` lists the tables per tier.
 
+### Views must say who may read them
+
+A view runs with its **owner's** rights, so it bypasses the RLS on the tables
+underneath; Supabase's default privileges `GRANT ALL` on every new view to
+`anon` and `authenticated`; and a single-table view is auto-updatable. Leave
+all three alone and the public anon key — shipped in every page — can read
+*and write* through the view. That is how `teachers_needing_review`,
+`profile_link_health` and `public_staff_directory` were open until migration
+127. Every new view therefore ends with either
+`ALTER VIEW … SET (security_invoker = true)` plus a `REVOKE ALL … FROM anon,
+authenticated` (read it server-side with the service role), or, if it is
+deliberately public, `REVOKE ALL` followed by `GRANT SELECT` only. The same goes
+for a `SECURITY DEFINER` function: `REVOKE EXECUTE … FROM PUBLIC, anon` unless
+the browser really calls it.
+
 ### Admin writes go through a proxy
 
 Client code calls `adminApi()` → `POST /api/admin`, gated by
@@ -170,6 +185,11 @@ only — parallel groups differ from the canonical assignment by design).
   sheet's own cap. A dialog rendered unconditionally and handed an `open` prop
   mounts on every page visit; for a heavy one, pair `next/dynamic` with
   `useMountOnceOpen` so it loads when first opened and still animates closed.
+- **Class dropdowns.** Use `<ClassSelect>` (`apps/erp/src/components`) wherever
+  a class is picked; don't map classes into a `Select` by hand. It takes class
+  rows or bare names, scrolls after ten rows and has a search. Any other long
+  list (subjects, teachers) can use the `SearchSelect` underneath it, in
+  `packages/shared`. The plain `Select` is for short, fixed lists.
 - **Styling.** Tailwind v4, custom theme: navy-900 (primary dark), blue-600
   (accent), gold-500 (secondary accent), cream-50 (backgrounds). **In this
   repo the `navy-*` and `blue-400..600` tokens are forest green** (navy-900 →
@@ -214,6 +234,14 @@ only — parallel groups differ from the canonical assignment by design).
   removing the app and re-adding it. Don't put a `?v=` on a `next/image` src —
   Next 16 rejects local image query strings unless `images.localPatterns.search`
   matches, so the version belongs on the manifest and `<link>` icons only.
+- **CSP and CSRF live in the proxy.** ERP and CMS build a per-request nonce
+  CSP in `packages/shared/src/lib/security/csp.ts` (no `'unsafe-inline'` on
+  scripts); a new third-party origin goes in that app's `ProxyPolicy.csp` in
+  `src/proxy.ts`, or it is silently blocked. An inline `<script>` needs
+  `nonce={await getNonce()}`. The same proxy 403s a cookie-authed `/api` write
+  whose `Sec-Fetch-Site`/`Origin` isn't this host; a new server-to-server
+  webhook goes in `csrfExemptPaths`. The website keeps a static CSP in its
+  `next.config.ts` so it can stay static/ISR.
 - **shadcn/ui** on base-ui primitives, not Radix. There is no `asChild` — use the
   `render` prop or a controlled `open`/`onOpenChange`.
 - **Icons.** Lucide React throughout; brand icons are hand-rolled SVGs in
@@ -228,7 +256,7 @@ only — parallel groups differ from the canonical assignment by design).
 
 ## Murlipura layer — what a sync must keep
 
-Sync method (Aug + Sep 2026): a per-file **three-way merge** of `apps/erp`,
+Sync method (Aug, Sep, Dec 2026): a per-file **three-way merge** of `apps/erp`,
 `apps/cms` and `packages/shared` with base = the upstream commit last synced,
 ours = this repo, theirs = upstream HEAD. Record the upstream SHA in the commit
 message and in `tasks/upstream-sync-*.md` — the next sync needs it as its base.

@@ -5,6 +5,9 @@ import { createUserSchema } from "@nkps/shared/lib/validations";
 import { generateSecurePassword } from "@nkps/shared/lib/password";
 import { storeTempPassword } from "@nkps/shared/lib/temp-credentials";
 import { rateLimit } from "@nkps/shared/lib/rate-limit";
+import { MIN_PASSWORD_LENGTH } from "@nkps/shared/lib/password-policy";
+import { sendSetPasswordEmail } from "@nkps/shared/lib/auth-links";
+import { writeAuditLog } from "@nkps/shared/lib/audit-log";
 import {
   linkProfileToStudent,
   linkProfileToTeacher,
@@ -41,7 +44,7 @@ export async function POST(request: Request) {
     // M4 — defense-in-depth. The route already requires admin, but creating an
     // auth user + sending a welcome email is a costly side effect; a future
     // regression that lowers the gate would expose unbounded user creation.
-    const limit = rateLimit({
+    const limit = await rateLimit({
       name: "erp-users-create",
       key: user.id,
       max: 30,
@@ -70,8 +73,31 @@ export async function POST(request: Request) {
 
     const { full_name, email, phone, role } = result.data;
 
-    // Generate a cryptographically secure default password
-    const password = body.password || generateSecurePassword();
+    // An admin may type a password to hand over in person; otherwise the
+    // account gets a random one nobody is told, and the person gets in through
+    // the set-password link emailed below. Either way the email carries no
+    // password, and must_change_password (set below) makes a typed one
+    // single-use.
+    const typedPassword: unknown = body.password;
+    if (
+      typedPassword !== undefined &&
+      typedPassword !== null &&
+      typedPassword !== "" &&
+      (typeof typedPassword !== "string" ||
+        typedPassword.length < MIN_PASSWORD_LENGTH)
+    ) {
+      return NextResponse.json(
+        {
+          error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters, or leave it blank to send a set-password link only.`,
+        },
+        { status: 400 }
+      );
+    }
+    const adminTypedPassword =
+      typeof typedPassword === "string" && typedPassword.length > 0;
+    const password = adminTypedPassword
+      ? (typedPassword as string)
+      : generateSecurePassword();
 
     const supabase = createAdminClient();
 
@@ -221,32 +247,23 @@ export async function POST(request: Request) {
       }
     }
 
-    // Send welcome email with credentials. We don't abort user creation if
-    // this fails, but we DO surface the failure so the admin knows to share
-    // the credentials manually (otherwise the new user can never log in).
+    // Email a one-time set-password link (never the password). We don't abort
+    // user creation if this fails, but we DO surface the failure: a random
+    // password nobody knows plus an email that never arrived is an account no
+    // one can enter. As the explicit fallback, a generated password comes back
+    // for the admin to hand over in person; must_change_password makes it
+    // single-use. A typed password the admin already has, so it is not echoed.
     let emailWarning: string | null = null;
-    try {
-      const { sendEmail, buildWelcomeEmail } = await import("@nkps/shared/lib/email");
-      const { getErpUrl } = await import("@nkps/shared/lib/cross-app");
-      const loginUrl = getErpUrl("/portal/login");
-      const html = buildWelcomeEmail({
-        fullName: full_name,
-        email,
-        password,
-        loginUrl,
-        role,
-      });
-      await sendEmail(
-        email,
-        "Welcome to NKPS Portal — Your Login Details Inside",
-        html
-      );
-    } catch (emailError) {
-      console.error("Failed to send welcome email:", emailError);
-      emailWarning =
-        emailError instanceof Error
-          ? `Welcome email not sent: ${emailError.message}. Please share the temporary password with the user manually.`
-          : "Welcome email not sent. Please share the temporary password with the user manually.";
+    const delivery = await sendSetPasswordEmail(supabase, {
+      email,
+      fullName: full_name,
+      role,
+      kind: "new-account",
+    });
+    if (!delivery.delivered) {
+      emailWarning = adminTypedPassword
+        ? `Set-password email not sent (${delivery.reason}). Give them the password you typed, or use Reset password later to send a new link.`
+        : `Set-password email not sent (${delivery.reason}). Share the temporary password below with the user directly.`;
     }
 
     // L16 — when we auto-create a teachers + staff_members shadow row, the
@@ -257,12 +274,29 @@ export async function POST(request: Request) {
         ? "A staff_members entry was auto-created with default category 'tgt' and subject '—'. Visit /people/staff to recategorize."
         : null;
 
+    await writeAuditLog(supabase, {
+      actorId: user.id,
+      actorRole: callerProfile.role,
+      action: "user.create",
+      targetTable: "profiles",
+      targetId: newUser.user?.id ?? null,
+      details: {
+        role,
+        password_typed_by_admin: adminTypedPassword,
+        email_delivered: delivery.delivered,
+      },
+      request,
+    });
+
     return NextResponse.json({
       success: true,
       user: newUser.user,
       email_warning: emailWarning,
       staff_notice: staffNotice,
-      ...(emailWarning ? { generated_password: password } : {}),
+      email_delivered: delivery.delivered,
+      ...(emailWarning && !adminTypedPassword
+        ? { generated_password: password }
+        : {}),
     });
   } catch (err) {
     console.error("API error:", err);
@@ -297,9 +331,124 @@ export async function PATCH(request: Request) {
       );
     }
 
-    const { id, role } = await request.json();
+    const body = await request.json();
+    const { id, role } = body;
 
-    if (!id || !role) {
+    if (!id || typeof id !== "string") {
+      return NextResponse.json({ error: "User id is required" }, { status: 400 });
+    }
+
+    // ── Super-admin grant / revoke (migration 135) ─────────────────────────
+    // `{ id, is_super_admin: boolean }`. The flag is service-role-only at the
+    // DB, so this is the only way to set it. Who may call it:
+    //   - a super admin, or
+    //   - while NO super admin exists yet, any admin (the bootstrap — there is
+    //     no other way in without SQL). The window closes on the first grant.
+    // The last super admin cannot be revoked: refunds would then have nobody
+    // able to approve them.
+    if (typeof body.is_super_admin === "boolean") {
+      const supabase = createAdminClient();
+      const wanted: boolean = body.is_super_admin;
+
+      const [{ data: callerRow }, { count: superCount }, { data: target }] =
+        await Promise.all([
+          supabase
+            .from("profiles")
+            .select("is_super_admin")
+            .eq("id", user.id)
+            .maybeSingle(),
+          supabase
+            .from("profiles")
+            .select("id", { count: "exact", head: true })
+            .eq("is_super_admin", true),
+          supabase
+            .from("profiles")
+            .select("role, is_super_admin")
+            .eq("id", id)
+            .maybeSingle(),
+        ]);
+
+      const callerIsSuper = callerRow?.is_super_admin === true;
+      const bootstrap = (superCount ?? 0) === 0;
+      if (!callerIsSuper && !bootstrap) {
+        return NextResponse.json(
+          { error: "Only a super admin can grant or revoke super admin." },
+          { status: 403 }
+        );
+      }
+      if (!target) {
+        return NextResponse.json({ error: "User not found" }, { status: 404 });
+      }
+      if (wanted && target.role !== "admin") {
+        return NextResponse.json(
+          { error: "Only an admin can be made a super admin. Change the role first." },
+          { status: 400 }
+        );
+      }
+      if (!wanted && target.is_super_admin && (superCount ?? 0) <= 1) {
+        return NextResponse.json(
+          {
+            error:
+              "This is the last super admin. Grant someone else first, then revoke.",
+          },
+          { status: 409 }
+        );
+      }
+      if (target.is_super_admin === wanted) {
+        return NextResponse.json({ success: true, unchanged: true });
+      }
+
+      const { error: flagErr } = await supabase
+        .from("profiles")
+        .update({ is_super_admin: wanted, updated_at: new Date().toISOString() })
+        .eq("id", id);
+      if (flagErr) {
+        console.error("Update is_super_admin error:", flagErr);
+        return NextResponse.json(
+          { error: "Failed to update super admin" },
+          { status: 500 }
+        );
+      }
+
+      await writeAuditLog(supabase, {
+        actorId: user.id,
+        actorRole: callerProfile.role,
+        action: "user.super_admin_change",
+        targetTable: "profiles",
+        targetId: id,
+        details: { to: wanted, bootstrap: bootstrap && !callerIsSuper },
+        request,
+      });
+      return NextResponse.json({ success: true });
+    }
+
+    // ── Activate / deactivate ─────────────────────────────────────────────
+    // `{ id, is_active: boolean }`. Used to be a browser-client UPDATE from the
+    // users page, which the migration-061 column grant (full_name, phone,
+    // avatar_url only) silently refused. Admin-only like the rest of PATCH.
+    if (typeof body.is_active === "boolean") {
+      if (id === user.id) {
+        return NextResponse.json(
+          { error: "You cannot deactivate your own login" },
+          { status: 400 }
+        );
+      }
+      const supabase = createAdminClient();
+      const { error: activeErr } = await supabase
+        .from("profiles")
+        .update({ is_active: body.is_active, updated_at: new Date().toISOString() })
+        .eq("id", id);
+      if (activeErr) {
+        console.error("Update is_active error:", activeErr);
+        return NextResponse.json(
+          { error: "Failed to update user status" },
+          { status: 500 }
+        );
+      }
+      return NextResponse.json({ success: true });
+    }
+
+    if (!role) {
       return NextResponse.json(
         { error: "User id and role are required" },
         { status: 400 }
@@ -323,6 +472,23 @@ export async function PATCH(request: Request) {
     }
 
     const supabase = createAdminClient();
+
+    // For the audit row: the role this account is moving away from.
+    const { data: before } = await supabase
+      .from("profiles")
+      .select("role")
+      .eq("id", id)
+      .maybeSingle();
+    const audit = (details: Record<string, unknown> = {}) =>
+      writeAuditLog(supabase, {
+        actorId: user.id,
+        actorRole: callerProfile.role,
+        action: "user.role_change",
+        targetTable: "profiles",
+        targetId: id,
+        details: { from: (before?.role as string | undefined) ?? null, to: role, ...details },
+        request,
+      });
 
     // Switching a login TO teacher requires a linked teacher record (migration
     // 068). Staff-role accounts carry no teacher link and there's no
@@ -361,6 +527,7 @@ export async function PATCH(request: Request) {
       if (!linked.ok) {
         return NextResponse.json({ error: linked.error }, { status: linked.status });
       }
+      await audit();
       return NextResponse.json({ success: true });
     }
 
@@ -396,13 +563,15 @@ export async function PATCH(request: Request) {
     // Editor capability is only valid for staff/teacher (and admin, which
     // bypasses the table). When the new role can't hold capability, drop any
     // stale grants so a future re-promotion doesn't reinstate the old set.
-    if (role === "admin" || role === "student" || role === "parent") {
+    const dropsGrants = role === "admin" || role === "student" || role === "parent";
+    if (dropsGrants) {
       await supabase
         .from("editor_permissions")
         .delete()
         .eq("editor_id", id);
     }
 
+    await audit(dropsGrants ? { editor_permissions_cleared: true } : {});
     return NextResponse.json({ success: true });
   } catch (err) {
     console.error("Update role error:", err);
@@ -515,21 +684,35 @@ export async function DELETE(request: Request) {
     const { error } = await supabase.auth.admin.deleteUser(id);
 
     if (error) {
+      // The detail (which table still points at this profile) stays in the
+      // server log; it names tables and constraints.
       console.error("Delete user error:", error);
-      const raw = error.message ?? "";
-      const isFkViolation =
-        raw.toLowerCase().includes("foreign key") ||
-        raw.toLowerCase().includes("violates");
+      const raw = (error.message ?? "").toLowerCase();
+      const isFkViolation = raw.includes("foreign key") || raw.includes("violates");
       return NextResponse.json(
         {
           error: isFkViolation
-            ? `Cannot delete user: this account is still referenced by other records (${raw}). Run migration 027 if you haven't already.`
-            : raw || "Failed to delete user",
+            ? "Cannot delete user: this account is still referenced by other records."
+            : "Failed to delete user",
         },
-        { status: 500 }
+        { status: isFkViolation ? 409 : 500 }
       );
     }
 
+    await writeAuditLog(supabase, {
+      actorId: user.id,
+      actorRole: callerProfile.role,
+      action: "user.delete",
+      targetTable: "profiles",
+      targetId: id,
+      details: {
+        role: (profile?.role as string | undefined) ?? null,
+        student_deleted: Boolean(profile?.student_id),
+        teacher_retired: Boolean(profile?.teacher_id),
+        parent_deleted: Boolean(profile?.parent_id),
+      },
+      request,
+    });
     return NextResponse.json({ success: true });
   } catch (err) {
     console.error("Delete user error:", err);

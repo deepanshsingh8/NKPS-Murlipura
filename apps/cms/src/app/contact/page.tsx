@@ -18,6 +18,8 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
 } from "@nkps/shared/components/ui/dropdown-menu";
+import { GlideIndicator } from "@nkps/shared/components/ui/glide-indicator";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import { cn } from "@nkps/shared/lib/utils";
 import { toast } from "sonner";
 import type { ContactSubmission } from "@nkps/shared/types";
@@ -36,6 +38,28 @@ function toWhatsAppNumber(phone: string): string {
     digits = digits.slice(1);
   }
   return digits.length === 10 ? `91${digits}` : digits;
+}
+
+function MessagesSkeleton() {
+  return (
+    <div className="space-y-3">
+      {[1, 2, 3, 4].map((i) => (
+        <div
+          key={i}
+          className="animate-pulse rounded-xl border border-gray-200 bg-white p-5 shadow-sm dark:border-border dark:bg-card"
+        >
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0 flex-1 space-y-2">
+              <div className="h-5 w-36 rounded bg-gray-200 dark:bg-muted" />
+              <div className="h-4 w-1/2 rounded bg-gray-200 dark:bg-muted" />
+              <div className="h-3 w-2/3 rounded bg-gray-200 sm:w-64 dark:bg-muted" />
+            </div>
+            <div className="h-4 w-20 shrink-0 rounded bg-gray-200 dark:bg-muted" />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
 }
 
 export default function AdminContactPage() {
@@ -112,16 +136,18 @@ export default function AdminContactPage() {
         )}
       </div>
 
-      <div className="flex gap-2 mb-6">
+      <div className="relative isolate mb-6 flex w-fit gap-1 rounded-xl bg-gray-100 p-1 dark:bg-muted">
+        <GlideIndicator activeKey={filter} className="rounded-lg bg-navy-900" />
         {filters.map(({ key, label }) => (
           <button
             key={key}
+            data-glide-active={filter === key || undefined}
             onClick={() => setFilter(key)}
             className={cn(
               "px-4 py-2 rounded-lg text-sm font-medium transition-colors",
               filter === key
-                ? "bg-navy-900 text-white"
-                : "bg-gray-100 dark:bg-muted text-gray-600 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-muted"
+                ? "text-white"
+                : "text-gray-600 hover:text-navy-900 dark:text-gray-300 dark:hover:text-white"
             )}
           >
             {label}
@@ -129,16 +155,8 @@ export default function AdminContactPage() {
         ))}
       </div>
 
-      {loading ? (
-        <div className="space-y-3">
-          {[1, 2, 3, 4].map((i) => (
-            <div
-              key={i}
-              className="bg-white dark:bg-card rounded-xl p-5 shadow-sm border border-gray-200 dark:border-border animate-pulse h-24"
-            />
-          ))}
-        </div>
-      ) : filtered.length === 0 ? (
+      <SkeletonHandoff loading={loading} skeleton={<MessagesSkeleton />}>
+        {filtered.length === 0 ? (
         <p className="text-gray-500 dark:text-gray-400 text-sm py-10 text-center">
           {filter === "all"
             ? "No contact messages yet."
@@ -293,6 +311,7 @@ export default function AdminContactPage() {
           })}
         </div>
       )}
+      </SkeletonHandoff>
     </div>
   );
 }

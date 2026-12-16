@@ -13,6 +13,7 @@
 // Missing results surface as blank cells — the sheet doubles as a gap audit.
 
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { YEAR_ROSTER_STATUSES } from "@/lib/class-roster";
 import { computeGrade, resolveGradeScaleForClass } from "@/lib/grading";
 
 export type SubjectRole = "main" | "optional";
@@ -79,6 +80,15 @@ export async function buildWhiteSheetData(
   ]);
   if (!cls || !exam) return null;
 
+  // A class can have its own maximum for an exam; marks are saved against it.
+  const { data: config } = await supabase
+    .from("class_exam_configs")
+    .select("max_marks_override")
+    .eq("class_id", classId)
+    .eq("exam_type_id", examTypeId)
+    .maybeSingle();
+  const maxMarks = Number(config?.max_marks_override ?? exam.max_marks);
+
   // Result master for this (class, year) — optional. When missing, sheet
   // treats every class_subjects row as 'main' so it still renders.
   const { data: masterRow } = await supabase
@@ -115,11 +125,15 @@ export async function buildWhiteSheetData(
           code: sub.code ?? null,
           role: (row.role as SubjectRole) ?? "main",
           sort_order: (row.sort_order as number) ?? 0,
-          max_marks: exam.max_marks as number,
+          max_marks: maxMarks,
         };
       })
       .filter((s): s is WhiteSheetSubject => Boolean(s));
-  } else {
+  }
+
+  // No rules set up, or rules with no subjects picked yet: use the class's own
+  // subjects. An empty sheet would look as if no marks had been entered.
+  if (subjects.length === 0) {
     const { data: classSubjects } = await supabase
       .from("class_subjects")
       .select("subjects(id, name, code, is_active)")
@@ -140,7 +154,7 @@ export async function buildWhiteSheetData(
           code: sub.code ?? null,
           role: "main",
           sort_order: 0,
-          max_marks: exam.max_marks as number,
+          max_marks: maxMarks,
         };
       }
     );
@@ -155,7 +169,7 @@ export async function buildWhiteSheetData(
     .from("student_enrollments")
     .select("student_id, roll_number, students(id, full_name, admission_no)")
     .eq("class_id", cls.id)
-    .eq("status", "active")
+    .in("status", YEAR_ROSTER_STATUSES)
     .order("roll_number", { ascending: true, nullsFirst: false });
 
   const studentRows = (enrollments ?? []).map((e) => {
@@ -185,13 +199,14 @@ export async function buildWhiteSheetData(
   }> = [];
 
   if (subjectIds.length > 0 && studentIds.length > 0) {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("results")
       .select("student_id, subject_id, marks_obtained, max_marks")
       .eq("class_id", classId)
       .eq("exam_type_id", examTypeId)
       .in("subject_id", subjectIds)
       .in("student_id", studentIds);
+    if (error) throw error;
     results = (data ?? []) as typeof results;
   }
 
@@ -264,7 +279,7 @@ export async function buildWhiteSheetData(
       academic_year_id: cls.academic_year_id as string,
       exam_type_id: exam.id as string,
       exam_name: exam.name as string,
-      exam_max_marks: exam.max_marks as number,
+      exam_max_marks: maxMarks,
       show_extra_separately: Boolean(masterRow?.show_extra_separately),
       has_result_master: Boolean(masterRow?.id),
     },

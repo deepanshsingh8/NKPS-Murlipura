@@ -16,6 +16,9 @@ import { useRouter } from "next/navigation";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { adminFetch } from "@nkps/shared/lib/admin-api";
 import { Button } from "@nkps/shared/components/ui/button";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { TableSkeleton } from "@/components/admin/TableSkeleton";
 import { Input } from "@nkps/shared/components/ui/input";
 import { Label } from "@nkps/shared/components/ui/label";
 import { Badge } from "@nkps/shared/components/ui/badge";
@@ -56,6 +59,7 @@ import {
   TabsTrigger,
 } from "@nkps/shared/components/ui/tabs";
 import { toast } from "sonner";
+import { saveResponse } from "@nkps/shared/lib/table-export";
 import { todayISO } from "@nkps/shared/lib/date";
 import {
   ArrowUpCircle,
@@ -71,8 +75,7 @@ import {
   Pencil,
   Plus,
   Receipt,
-  Search,
-  ShieldAlert,
+    ShieldAlert,
   Trash2,
   Upload,
   User,
@@ -129,6 +132,8 @@ import { AcademicSessionPicker } from "@nkps/shared/components/AcademicSessionPi
 import { useAcademicSession } from "@nkps/shared/lib/hooks/use-academic-session";
 import { MIN_CORRECTION_REASON } from "@/lib/historical-correction";
 import type { Student, Stream, EnrollmentStatus } from "@nkps/shared/types";
+import { SearchInput } from "@nkps/shared/components/ui/search-input";
+import { ClassSelect } from "@/components/ClassSelect";
 
 interface ClassOption {
   id: string;
@@ -1164,11 +1169,14 @@ export default function AdminStudentsPage() {
         toast.error(json.error || "Failed to invite guardian");
         return;
       }
+      if (json.email_warning) {
+        toast.warning(json.email_warning, { duration: 12000 });
+      }
       if (json.link_warning) {
         toast.warning(json.link_warning);
-      } else {
+      } else if (!json.email_warning) {
         toast.success(
-          `Invited ${inviteForm.full_name.trim()} as ${inviteForm.relationship} of ${inviteStudent.full_name}. A welcome email with login details was sent.`
+          `Invited ${inviteForm.full_name.trim()} as ${inviteForm.relationship} of ${inviteStudent.full_name}. A welcome email with a set-password link was sent.`
         );
       }
       setInviteStudent(null);
@@ -1348,9 +1356,11 @@ export default function AdminStudentsPage() {
 
   const handleDelete = async (student: StudentRow) => {
     if (
-      !confirm(
-        `Are you sure you want to delete ${student.full_name}? This cannot be undone.`
-      )
+      !(await confirmAction({
+        title: `Are you sure you want to delete ${student.full_name}?`,
+        description: "This cannot be undone.",
+        confirmLabel: "Delete student",
+      }))
     )
       return;
 
@@ -1415,19 +1425,12 @@ export default function AdminStudentsPage() {
   const handleDownloadProfile = async (student: StudentRow) => {
     try {
       const res = await adminFetch(`/api/students/${student.id}/export`);
-      if (!res.ok) {
-        toast.error("Failed to export student profile");
-        return;
-      }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `student-profile-${student.admission_no}.xlsx`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      const failure = await saveResponse(
+        res,
+        `student-profile-${student.admission_no}.xlsx`,
+        "Failed to export student profile"
+      );
+      if (failure) toast.error(failure);
     } catch {
       toast.error("Failed to export student profile");
     }
@@ -1625,9 +1628,12 @@ export default function AdminStudentsPage() {
   const handleBulkDelete = async () => {
     if (selectedIds.size === 0) return;
     if (
-      !confirm(
-        `Delete ${selectedIds.size} student${selectedIds.size === 1 ? "" : "s"}? This will also remove their enrollments and linked portal accounts. This cannot be undone.`
-      )
+      !(await confirmAction({
+        title: `Delete ${selectedIds.size} student${selectedIds.size === 1 ? "" : "s"}?`,
+        description:
+          "This will also remove their enrollments and linked portal accounts. This cannot be undone.",
+        confirmLabel: `Delete ${selectedIds.size} student${selectedIds.size === 1 ? "" : "s"}`,
+      }))
     )
       return;
 
@@ -1771,14 +1777,6 @@ export default function AdminStudentsPage() {
   // second, divergent way of listing students (its own fetch, its own search,
   // its own columns). One list, one search box, one mental model.
   const renderAlumniList = () => {
-    if (alumniLoading) {
-      return (
-        <div className="flex justify-center py-12">
-          <Loader2 className="h-6 w-6 animate-spin text-gray-400 dark:text-gray-500" />
-        </div>
-      );
-    }
-
     const q = deferredSearch.trim().toLowerCase();
     const rows = q
       ? alumniRows.filter(
@@ -2055,33 +2053,14 @@ export default function AdminStudentsPage() {
       </div>
 
       <div className="erp-table-container p-4 sm:p-6">
-        <div className="flex flex-col sm:flex-row gap-4 mb-6">
-          <div className="w-full sm:w-64">
-            <Select
-              value={selectedClassId || "all"}
-              items={[{ value: "all", label: "All Classes" }, ...classes.map((c) => ({ value: c.id, label: classLabel(c) }))]}
-              onValueChange={(val) => setSelectedClassId(!val || val === "all" ? "" : val)}
-            >
-              <SelectTrigger className="h-10">
-                <SelectValue placeholder="All Classes" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">All Classes</SelectItem>
-                {classes.map((c) => (
-                  <SelectItem key={c.id} value={c.id} label={classLabel(c)}>
-                    {classLabel(c)}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-          <div className="relative flex-1">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400 dark:text-gray-500" />
-            <Input
-              placeholder="Search by name or admission number..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className="pl-10 h-10 border-gray-200 dark:border-border focus:border-navy-900 focus:ring-navy-900 dark:focus:border-gold-500 dark:focus:ring-gold-500/20"
+        <div className="flex flex-col sm:flex-row sm:items-center gap-4 mb-6">
+          <div className="w-full sm:w-auto">
+            <ClassSelect
+              classes={classes}
+              allLabel="All classes"
+              value={selectedClassId}
+              onValueChange={setSelectedClassId}
+              className="sm:w-52"
             />
           </div>
           <div className="flex items-center">
@@ -2091,6 +2070,13 @@ export default function AdminStudentsPage() {
               {visibleStudents.length === 1 ? "" : "s"}
             </Badge>
           </div>
+          <SearchInput
+            className="sm:ml-auto"
+            placeholder="Search students…"
+            hint="Search by name or admission number…"
+            value={search}
+            onValueChange={setSearch}
+          />
         </div>
 
         {/* Active transport chip — set by the dashboard's Transport
@@ -2217,126 +2203,136 @@ export default function AdminStudentsPage() {
         </Tabs>
 
         {activeTab === "alumni" ? (
-          renderAlumniList()
-        ) : loading ? (
-          <div className="flex justify-center py-12">
-            <Loader2 className="h-6 w-6 animate-spin text-gray-400 dark:text-gray-500" />
-          </div>
-        ) : filteredStudents.length === 0 ? (
-          <div className="text-center py-12">
-            <Users className="h-12 w-12 mx-auto text-gray-300 dark:text-gray-600 mb-3" />
-            <p className="text-gray-500 dark:text-gray-400 mb-2">
-              No students in {STUDENT_TABS.find((t) => t.key === activeTab)?.label}.
-            </p>
-            {/* Without this, tabs turn "I searched and got nothing" into a
-                daily complaint — the match is usually one tab over. */}
-            {searchFiltered.length > 0 ? (
-              <Button
-                variant="outline"
-                size="sm"
-                className="mt-1"
-                onClick={() => setStatusTab("all")}
-              >
-                {searchFiltered.length} match
-                {searchFiltered.length === 1 ? "es" : ""} in other statuses — view All
-              </Button>
-            ) : (
-              <p className="text-sm text-gray-400 dark:text-gray-500">
-                Upload an Excel file or add students individually.
-              </p>
-            )}
-          </div>
+          <SkeletonHandoff
+            key="alumni"
+            loading={alumniLoading}
+            skeleton={<TableSkeleton columns={isAdmin ? 5 : 4} />}
+          >
+            {renderAlumniList}
+          </SkeletonHandoff>
         ) : (
-          <>
-            <TableFilterSummary
-              ctl={table}
-              total={filteredStudents.length}
-              shown={visibleStudents.length}
-            />
-            <div className="overflow-x-auto">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead className="w-10">
-                      <Checkbox
-                        checked={selectedIds.size === visibleStudents.length && visibleStudents.length > 0}
-                        onCheckedChange={toggleSelectAll}
-                        aria-label={`Select all ${visibleStudents.length} filtered students`}
-                        title={`Select all ${visibleStudents.length} filtered students (not just this page)`}
-                      />
-                    </TableHead>
-                    <SortFilterHead ctl={table} col="admission_no" />
-                    <SortFilterHead ctl={table} col="full_name" />
-                    {!selectedClassId && <SortFilterHead ctl={table} col="class" />}
-                    {selectedClassId && <SortFilterHead ctl={table} col="roll_number" />}
-                    <SortFilterHead ctl={table} col="father_name" />
-                    <SortFilterHead ctl={table} col="gender" />
-                    <SortFilterHead ctl={table} col="transport" />
-                    <SortFilterHead ctl={table} col="status" />
-                    <TableHead className="text-right">Actions</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {visibleStudents.length === 0 && (
-                    <TableRow>
-                      <TableCell
-                        colSpan={9}
-                        className="py-10 text-center text-gray-500 dark:text-gray-400"
-                      >
-                        No students match the column filters.
-                      </TableCell>
-                    </TableRow>
-                  )}
-                  {pagedStudents.map((student) => (
-                    <StudentTableRow
-                      key={student.id}
-                      student={student}
-                      selected={selectedIds.has(student.id)}
-                      showClassColumn={!selectedClassId}
-                      isAdmin={!!isAdmin}
-                      sessionClosed={session.isPastSession}
-                      unlocked={unlockedIds.has(student.id)}
-                      actions={rowActions}
-                    />
-                  ))}
-                </TableBody>
-              </Table>
-            </div>
-
-            {pageCount > 1 && (
-              <div className="flex items-center justify-between gap-3 px-1 py-3 text-sm">
-                <p className="text-gray-500 dark:text-gray-400">
-                  Showing{" "}
-                  <strong className="text-gray-700 dark:text-gray-200">
-                    {(safePage - 1) * PAGE_SIZE + 1}–
-                    {Math.min(safePage * PAGE_SIZE, visibleStudents.length)}
-                  </strong>{" "}
-                  of {visibleStudents.length}
+          <SkeletonHandoff
+            key="students"
+            loading={loading}
+            skeleton={<TableSkeleton columns={9} rows={10} />}
+          >
+            {filteredStudents.length === 0 ? (
+              <div className="text-center py-12">
+                <Users className="h-12 w-12 mx-auto text-gray-300 dark:text-gray-600 mb-3" />
+                <p className="text-gray-500 dark:text-gray-400 mb-2">
+                  No students in {STUDENT_TABS.find((t) => t.key === activeTab)?.label}.
                 </p>
-                <div className="flex items-center gap-2">
+                {/* Without this, tabs turn "I searched and got nothing" into a
+                    daily complaint — the match is usually one tab over. */}
+                {searchFiltered.length > 0 ? (
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => setPage((p) => Math.max(1, p - 1))}
-                    disabled={safePage <= 1}
+                    className="mt-1"
+                    onClick={() => setStatusTab("all")}
                   >
-                    Previous
+                    {searchFiltered.length} match
+                    {searchFiltered.length === 1 ? "es" : ""} in other statuses — view All
                   </Button>
-                  <span className="text-xs text-gray-500 dark:text-gray-400">
-                    Page {safePage} of {pageCount}
-                  </span>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setPage((p) => Math.min(pageCount, p + 1))}
-                    disabled={safePage >= pageCount}
-                  >
-                    Next
-                  </Button>
-                </div>
+                ) : (
+                  <p className="text-sm text-gray-400 dark:text-gray-500">
+                    Upload an Excel file or add students individually.
+                  </p>
+                )}
               </div>
+            ) : (
+              <>
+                <TableFilterSummary
+                  ctl={table}
+                  total={filteredStudents.length}
+                  shown={visibleStudents.length}
+                />
+                <div className="overflow-x-auto">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead className="w-10">
+                          <Checkbox
+                            checked={selectedIds.size === visibleStudents.length && visibleStudents.length > 0}
+                            onCheckedChange={toggleSelectAll}
+                            aria-label={`Select all ${visibleStudents.length} filtered students`}
+                            title={`Select all ${visibleStudents.length} filtered students (not just this page)`}
+                          />
+                        </TableHead>
+                        <SortFilterHead ctl={table} col="admission_no" />
+                        <SortFilterHead ctl={table} col="full_name" />
+                        {!selectedClassId && <SortFilterHead ctl={table} col="class" />}
+                        {selectedClassId && <SortFilterHead ctl={table} col="roll_number" />}
+                        <SortFilterHead ctl={table} col="father_name" />
+                        <SortFilterHead ctl={table} col="gender" />
+                        <SortFilterHead ctl={table} col="transport" />
+                        <SortFilterHead ctl={table} col="status" />
+                        <TableHead className="text-right">Actions</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {visibleStudents.length === 0 && (
+                        <TableRow>
+                          <TableCell
+                            colSpan={9}
+                            className="py-10 text-center text-gray-500 dark:text-gray-400"
+                          >
+                            No students match the column filters.
+                          </TableCell>
+                        </TableRow>
+                      )}
+                      {pagedStudents.map((student) => (
+                        <StudentTableRow
+                          key={student.id}
+                          student={student}
+                          selected={selectedIds.has(student.id)}
+                          showClassColumn={!selectedClassId}
+                          isAdmin={!!isAdmin}
+                          sessionClosed={session.isPastSession}
+                          unlocked={unlockedIds.has(student.id)}
+                          actions={rowActions}
+                        />
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+
+                {pageCount > 1 && (
+                  <div className="flex items-center justify-between gap-3 px-1 py-3 text-sm">
+                    <p className="text-gray-500 dark:text-gray-400">
+                      Showing{" "}
+                      <strong className="text-gray-700 dark:text-gray-200">
+                        {(safePage - 1) * PAGE_SIZE + 1}–
+                        {Math.min(safePage * PAGE_SIZE, visibleStudents.length)}
+                      </strong>{" "}
+                      of {visibleStudents.length}
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setPage((p) => Math.max(1, p - 1))}
+                        disabled={safePage <= 1}
+                      >
+                        Previous
+                      </Button>
+                      <span className="text-xs text-gray-500 dark:text-gray-400">
+                        Page {safePage} of {pageCount}
+                      </span>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setPage((p) => Math.min(pageCount, p + 1))}
+                        disabled={safePage >= pageCount}
+                      >
+                        Next
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
-          </>
+          </SkeletonHandoff>
         )}
       </div>
 
@@ -2567,7 +2563,7 @@ export default function AdminStudentsPage() {
                     <DialogTitle>Invite a guardian</DialogTitle>
                     <p className="text-xs text-gray-500 mt-0.5">
                       Creates a parent login linked to {inviteStudent.full_name} (
-                      {inviteStudent.admission_no}) and emails them their credentials.
+                      {inviteStudent.admission_no}) and emails them a link to set their password.
                     </p>
                   </div>
                 </div>
@@ -2909,36 +2905,14 @@ export default function AdminStudentsPage() {
                 <Label className="text-xs font-medium">
                   Reactivate Class (optional)
                 </Label>
-                <Select
+                <ClassSelect
+                  classes={classes}
                   value={revertForm.reactivate_class_id}
-                  items={classes
-                    .filter(
-                      (c) =>
-                        !revertForm.reactivate_academic_year_id ||
-                        true /* class list isn't year-filtered here; keep flexible */
-                    )
-                    .map((c) => ({
-                      value: c.id,
-                      label: formatClassName(c),
-                    }))}
-                  onValueChange={(v) =>
-                    setRevertForm((p) => ({
-                      ...p,
-                      reactivate_class_id: v ?? "",
-                    }))
+                  onValueChange={(id) =>
+                    setRevertForm((p) => ({ ...p, reactivate_class_id: id }))
                   }
-                >
-                  <SelectTrigger className="w-full">
-                    <SelectValue placeholder="Pick class (optional)" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {classes.map((c) => (
-                      <SelectItem key={c.id} value={c.id} label={formatClassName(c)}>
-                        {formatClassName(c)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                  placeholder="Pick class (optional)"
+                />
               </div>
             </div>
           </div>

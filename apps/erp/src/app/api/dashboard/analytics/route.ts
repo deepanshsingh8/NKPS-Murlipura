@@ -5,11 +5,13 @@ import {
   resolveEffectiveFeeLines,
   computeDuesBreakdown,
   summariseFeeCollection,
+  sessionMonths,
   type FeeCollectionEntry,
   type StopFeeLookup,
   type DuesPaymentRow,
 } from "@/lib/fees";
 import type { FeeStructure, TransportDirection } from "@nkps/shared/types";
+import { loadTransportPeriods } from "@/lib/transport-history";
 import type { FeatureKey } from "@nkps/shared/lib/permissions";
 import { todayISO, toISODate } from "@nkps/shared/lib/date";
 import { fetchAllRows, type PagedResult } from "@nkps/shared/lib/fetch-all-rows";
@@ -74,7 +76,7 @@ export async function GET() {
   // Each read carries an .order() on the primary key. Paging with LIMIT/OFFSET
   // and no ORDER BY has no stable row order, so a page boundary can repeat one
   // row while dropping another — on fee_payments that double-counts a receipt.
-  type AttendanceRow = { status: string; date: string };
+  type AttendanceTotalRow = { bucket: string; status: string; n: number };
   type PaymentRow = DuesPaymentRow & { student_id: string };
   type StopFeeRow = {
     bus_stop_id: string;
@@ -84,6 +86,7 @@ export async function GET() {
     bus_stops: { name: string } | { name: string }[] | null;
   };
   type EnrollmentRow = {
+    id: string;
     student_id: string;
     class_id: string;
     stream_id: string | null;
@@ -118,7 +121,7 @@ export async function GET() {
   });
 
   const [
-    attendanceRes,
+    attendanceTotalsRes,
     feePaymentsRes,
     feeStructuresRes,
     stopFeesRes,
@@ -126,20 +129,16 @@ export async function GET() {
     admissionsRes,
     exitsRes,
   ] = await Promise.all([
-      // A month of whole-school attendance is tens of thousands of rows, so
-      // this is the one read that genuinely pages several times. Two narrow
-      // columns per row keep each page cheap.
+      // A month of whole-school attendance is tens of thousands of rows; it
+      // used to be paged down here 1,000 at a time and counted in JS. The
+      // database counts it instead (migration 129): ~31 days × 4 statuses.
       wantAttendance
-        ? fetchAllRows<AttendanceRow>((from, to) =>
-            admin
-              .from("attendance")
-              .select("status, date")
-              .gte("date", monthStartStr)
-              .lte("date", monthEndStr)
-              .order("id")
-              .range(from, to)
-          )
-        : emptyPage<AttendanceRow>(),
+        ? admin.rpc("attendance_totals", {
+            p_from: monthStartStr,
+            p_to: monthEndStr,
+            p_group_by: "date",
+          })
+        : Promise.resolve({ data: [] as AttendanceTotalRow[], error: null }),
 
       // Filter on fee_payments.academic_year_id directly — the previous
       // !inner join through fee_structures dropped transport-slab payments
@@ -155,7 +154,7 @@ export async function GET() {
             admin
               .from("fee_payments")
               .select(
-                "student_id, fee_structure_id, amount_paid, refund_amount, waiver_amount, status"
+                "student_id, fee_structure_id, bus_stop_id, amount_paid, refund_amount, waiver_amount, status"
               )
               .eq("academic_year_id", currentYearId)
               .in("status", ["paid", "partial", "refunded"])
@@ -205,7 +204,7 @@ export async function GET() {
             admin
               .from("student_enrollments")
               .select(
-                "student_id, class_id, stream_id, has_transport, bus_stop_id, transport_direction, transport_fee_override, status, classes!inner(name, section, academic_year_id), streams(name, code), students(admission_date)"
+                "id, student_id, class_id, stream_id, has_transport, bus_stop_id, transport_direction, transport_fee_override, status, classes!inner(name, section, academic_year_id), streams(name, code), students(admission_date)"
               )
               .eq("classes.academic_year_id", currentYearId)
               .eq("status", "active")
@@ -261,8 +260,8 @@ export async function GET() {
   //
   // A failed or short read is left out rather than charted: half a month's
   // rows draw a plausible picture of a school that stopped marking attendance.
-  if (wantAttendance && !attendanceRes.error && !attendanceRes.truncated) {
-    const rows = attendanceRes.data;
+  if (wantAttendance && !attendanceTotalsRes.error) {
+    const rows = (attendanceTotalsRes.data ?? []) as AttendanceTotalRow[];
     const daysInMonth = monthEnd.getDate();
     const buckets: {
       date: string;
@@ -274,12 +273,13 @@ export async function GET() {
     }[] = [];
     const byDate = new Map<string, { present: number; absent: number; late: number }>();
     for (const r of rows) {
-      const slot = byDate.get(r.date) ?? { present: 0, absent: 0, late: 0 };
-      if (r.status === "present") slot.present++;
-      else if (r.status === "absent") slot.absent++;
-      else if (r.status === "late") slot.late++;
-      else if (r.status === "half_day") slot.present += 0.5; // count half-day as half present
-      byDate.set(r.date, slot);
+      const slot = byDate.get(r.bucket) ?? { present: 0, absent: 0, late: 0 };
+      const n = Number(r.n);
+      if (r.status === "present") slot.present += n;
+      else if (r.status === "absent") slot.absent += n;
+      else if (r.status === "late") slot.late += n;
+      else if (r.status === "half_day") slot.present += 0.5 * n; // count half-day as half present
+      byDate.set(r.bucket, slot);
     }
     for (let d = 1; d <= daysInMonth; d++) {
       const dt = toISODate(new Date(Date.UTC(todayYear, todayMonth - 1, d)), "UTC");
@@ -383,6 +383,15 @@ export async function GET() {
     // year's fee_payments — put money from students who have since left the
     // roll into a numerator whose denominator excluded them, so the card
     // compared two different schools.
+    // Transport histories (migration 140): each month's bus fee at the stop
+    // the student was on, and the months ridden by those who have left it.
+    const periodsByEnrollment = currentYearId
+      ? await loadTransportPeriods(admin, { academicYearId: currentYearId })
+      : new Map();
+    const monthList =
+      currentYearRange?.start_date && currentYearRange?.end_date
+        ? sessionMonths(currentYearRange.start_date, currentYearRange.end_date)
+        : [];
     const entries: FeeCollectionEntry[] = [];
     for (const e of enrollments) {
       const raw = e.classes;
@@ -403,6 +412,9 @@ export async function GET() {
         direction: e.transport_direction ?? "both",
         feeOverride: e.transport_fee_override,
         stopFees,
+        transportPeriods: periodsByEnrollment.get(e.id) ?? null,
+        sessionMonthList: monthList,
+        admissionDate: student?.admission_date,
       });
       const receipts = paymentsByStudent.get(e.student_id) ?? [];
       entries.push({
@@ -557,5 +569,15 @@ export async function GET() {
     };
   }
 
-  return NextResponse.json(response);
+  // Every dashboard visit recomputed the whole school's dues. Two minutes of
+  // browser-only caching absorbs the back-and-forth navigation without the
+  // numbers going meaningfully stale. `private` keeps it out of any shared
+  // cache, and Vary: Authorization keeps a second login on the same browser
+  // from being served the first user's blocks.
+  return NextResponse.json(response, {
+    headers: {
+      "Cache-Control": "private, max-age=120",
+      Vary: "Authorization",
+    },
+  });
 }

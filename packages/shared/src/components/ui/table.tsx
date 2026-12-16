@@ -20,6 +20,14 @@ export interface TableProps extends React.ComponentProps<"table"> {
    * tables that happen to share their header labels.
    */
   tableId?: string
+  /**
+   * For a long, wide table: it scrolls inside its own box, sized to the
+   * screen, instead of with the page. The column headings then stay in view
+   * while the rows scroll under them, and the horizontal scrollbar sits at
+   * the bottom of the box — on screen — rather than under the last row, a
+   * page or two below where anyone is reading.
+   */
+  stickyHeader?: boolean
 }
 
 function Table({
@@ -28,6 +36,7 @@ function Table({
   children,
   resizable = true,
   tableId,
+  stickyHeader = false,
   ...props
 }: TableProps) {
   const tableRef = React.useRef<HTMLTableElement>(null)
@@ -51,7 +60,14 @@ function Table({
         data-slot="table-container"
         // overscroll-x-contain so swiping a wide table sideways doesn't also
         // trigger the browser's back gesture.
-        className="relative w-full overflow-x-auto overscroll-x-contain"
+        className={cn(
+          "relative w-full overflow-x-auto overscroll-x-contain",
+          // dvh, not vh: the box has to end above the phone's browser bar.
+          // The 11rem is the page header and the pagination bar under the
+          // table, so both stay reachable without scrolling the page.
+          stickyHeader &&
+            "max-h-[calc(100dvh-11rem)] min-h-48 overflow-y-auto rounded-lg border border-gray-100 dark:border-border"
+        )}
       >
         <table
           ref={tableRef}
@@ -64,6 +80,13 @@ function Table({
             // its `whitespace-nowrap` content across the neighbour.
             sized &&
               "[&_td]:overflow-hidden [&_td]:text-ellipsis [&_th]:overflow-hidden [&_th]:text-ellipsis",
+            // Sticky goes on the cells: a sticky <thead> is ignored by
+            // browsers that collapse table borders. The heading needs an
+            // opaque fill (the default one is translucent and rows would
+            // show through it), and a shadow for its bottom rule, because a
+            // collapsed border stays behind with the row it belongs to.
+            stickyHeader &&
+              "[&_thead_th]:sticky [&_thead_th]:top-0 [&_thead_th]:z-10 [&_thead_th]:bg-gray-50 dark:[&_thead_th]:bg-gray-900 [&_thead_th]:shadow-[inset_0_-1px_0_var(--color-gray-200)] dark:[&_thead_th]:shadow-[inset_0_-1px_0_var(--color-gray-700)]",
             className
           )}
           style={{ ...style, ...tableStyle }}

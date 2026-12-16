@@ -48,6 +48,8 @@ import { cn } from "@nkps/shared/lib/utils";
 import { UpcomingEvents } from "@nkps/shared/components/UpcomingEvents";
 import { linkChildSchema, type LinkChildData } from "@nkps/shared/lib/validations";
 import type { Profile } from "@nkps/shared/types";
+import { PageHandoff } from "@/components/portal/PageHandoff";
+import { ParentHomeSkeleton } from "@/components/portal/skeletons";
 
 interface WardEnrollment {
   student_id: string;
@@ -216,13 +218,7 @@ export default function ParentDashboard() {
     fetchData();
   }, []);
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="h-8 w-8 animate-spin rounded-full border-4 border-navy-900/20 border-t-navy-900" />
-      </div>
-    );
-  }
+  if (loading) return <PageHandoff loading skeleton={<ParentHomeSkeleton />} />;
 
   const rawName = profile?.full_name?.trim();
   const firstName =
@@ -234,7 +230,7 @@ export default function ParentDashboard() {
         ? "Good afternoon"
         : "Good evening";
 
-  return (
+  const content = (
     <div className="space-y-8">
       {/* Welcome */}
       <div>
@@ -516,4 +512,6 @@ export default function ParentDashboard() {
       </div>
     </div>
   );
+
+  return <PageHandoff skeleton={<ParentHomeSkeleton />}>{content}</PageHandoff>;
 }

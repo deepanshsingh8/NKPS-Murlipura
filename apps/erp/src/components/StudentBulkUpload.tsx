@@ -21,6 +21,7 @@ import {
   TableRow,
 } from "@nkps/shared/components/ui/table";
 import { Button } from "@nkps/shared/components/ui/button";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
 import { Input } from "@nkps/shared/components/ui/input";
 import { Label } from "@nkps/shared/components/ui/label";
 import { Badge } from "@nkps/shared/components/ui/badge";
@@ -269,6 +270,9 @@ export function StudentBulkUpload({
   const [step, setStep] = useState<"upload" | "preview" | "results">("upload");
   const [parsedRows, setParsedRows] = useState<ParsedRow[]>([]);
   const [fileName, setFileName] = useState("");
+  // Reading a workbook loads the xlsx library and parses every sheet in the
+  // browser — a second or more on a big file, with nothing on screen until now.
+  const [parsing, setParsing] = useState(false);
   const [mappedKeys, setMappedKeys] = useState<string[]>([]);
   const [unrecognizedHeaders, setUnrecognizedHeaders] = useState<string[]>([]);
   // Kept so a mapping accepted later can be applied without re-reading the file.
@@ -294,7 +298,10 @@ export function StudentBulkUpload({
   const [targetYearId, setTargetYearId] = useState("");
   const [backfillStatus, setBackfillStatus] = useState("passed");
   const [uploading, setUploading] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<{
+    label: string;
+    percent: number;
+  } | null>(null);
   const [uploadResult, setUploadResult] = useState<UploadResult | null>(null);
 
   // Fetch existing classes (+ their subjects, for Subjects column preview
@@ -385,8 +392,13 @@ export function StudentBulkUpload({
       if (!file) return;
 
       setFileName(file.name);
+      setParsing(true);
 
       const reader = new FileReader();
+      reader.onerror = () => {
+        setParsing(false);
+        toast.error("Couldn't read that file. Try saving it again and re-uploading.");
+      };
       reader.onload = async (evt) => {
         try {
           const XLSX = await import("xlsx");
@@ -436,6 +448,8 @@ export function StudentBulkUpload({
           toast.success(`Parsed ${parsed.length} rows from ${file.name}`);
         } catch {
           toast.error("Failed to parse file. Please ensure it is a valid Excel or CSV file.");
+        } finally {
+          setParsing(false);
         }
       };
       reader.readAsArrayBuffer(file);
@@ -651,9 +665,10 @@ export function StudentBulkUpload({
       for (let i = 0; i < validRows.length; i += CHUNK_SIZE) {
         const chunk = validRows.slice(i, i + CHUNK_SIZE);
         if (validRows.length > CHUNK_SIZE) {
-          setUploadProgress(
-            `Uploading ${Math.min(i + CHUNK_SIZE, validRows.length)} of ${validRows.length}…`
-          );
+          setUploadProgress({
+            label: `Uploading rows ${i + 1}–${Math.min(i + CHUNK_SIZE, validRows.length)} of ${validRows.length}…`,
+            percent: (i / validRows.length) * 100,
+          });
         }
         const res = await adminFetch("/api/students/bulk", {
           method: "POST",
@@ -816,19 +831,33 @@ export function StudentBulkUpload({
             <div>
               <Label>Upload Excel or CSV File</Label>
               <div className="mt-2 border-2 border-dashed border-gray-300 rounded-xl p-8 text-center hover:border-navy-400 transition-colors">
-                <Upload className="h-10 w-10 mx-auto text-gray-400 mb-3" />
-                <p className="text-sm text-gray-600 dark:text-gray-300 mb-2">
-                  Drop your file here or click to browse
-                </p>
-                <p className="text-xs text-gray-400 mb-4">
-                  Supports .xlsx, .xls, and .csv files
-                </p>
-                <Input
-                  type="file"
-                  accept=".xlsx,.xls,.csv"
-                  onChange={handleFileChange}
-                  className="max-w-xs mx-auto"
-                />
+                {parsing ? (
+                  <div className="py-6" role="status" aria-live="polite">
+                    <Loader2 className="h-10 w-10 mx-auto animate-spin text-navy-900 dark:text-white mb-3" />
+                    <p className="text-sm font-medium text-navy-900 dark:text-white">
+                      Reading {fileName}…
+                    </p>
+                    <p className="text-xs text-gray-400 mt-1">
+                      Checking the columns and every row. Large files can take a few seconds.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <Upload className="h-10 w-10 mx-auto text-gray-400 mb-3" />
+                    <p className="text-sm text-gray-600 dark:text-gray-300 mb-2">
+                      Drop your file here or click to browse
+                    </p>
+                    <p className="text-xs text-gray-400 mb-4">
+                      Supports .xlsx, .xls, and .csv files
+                    </p>
+                    <Input
+                      type="file"
+                      accept=".xlsx,.xls,.csv"
+                      onChange={handleFileChange}
+                      className="max-w-xs mx-auto"
+                    />
+                  </>
+                )}
               </div>
             </div>
 
@@ -1349,23 +1378,17 @@ export function StudentBulkUpload({
               >
                 Cancel
               </Button>
-              <Button
+              <ProgressButton
+                pending={uploading}
+                progress={uploadProgress?.percent}
+                pendingLabel={uploadProgress?.label ?? "Uploading…"}
                 onClick={handleSubmit}
-                disabled={validRows.length === 0 || uploading}
+                disabled={validRows.length === 0}
                 className="bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900"
               >
-                {uploading ? (
-                  <>
-                    <span className="h-4 w-4 mr-2 animate-spin rounded-full border-2 border-white border-t-transparent" />
-                    {uploadProgress || "Uploading..."}
-                  </>
-                ) : (
-                  <>
-                    <Upload className="h-4 w-4 mr-2" />
-                    Import {validRows.length} Student{validRows.length === 1 ? "" : "s"}
-                  </>
-                )}
-              </Button>
+                <Upload className="h-4 w-4 mr-2" />
+                Import {validRows.length} Student{validRows.length === 1 ? "" : "s"}
+              </ProgressButton>
             </DialogFooter>
           </div>
         )}

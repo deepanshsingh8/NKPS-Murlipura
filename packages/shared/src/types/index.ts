@@ -148,6 +148,9 @@ export interface Profile {
   avatar_url: string | null;
   is_active: boolean;
   must_change_password: boolean;
+  /** Admin who may refund fee payments directly and approve refund requests
+   *  (migration 135). Always false for non-admin roles. */
+  is_super_admin: boolean;
   teacher_id: string | null;
   student_id: string | null;
   parent_id: string | null;
@@ -794,6 +797,33 @@ export interface TransportFeeLine {
   student_type: 'both';
   stop_name: string;          // for UI label, e.g. "100 Feet Road"
   direction: TransportDirection;
+  // Migration 140 — the fee month by month (YYYY-MM), from the student's
+  // transport history: each month priced at the arrangement in force that
+  // month, 0 for a month off the bus. Null when there is no history, and the
+  // line is then billed at `amount` every month, as before.
+  month_fees?: TransportMonthFee[] | null;
+}
+
+/** One month of a bus fee priced from the transport history (migration 140). */
+export interface TransportMonthFee {
+  month: string;              // YYYY-MM
+  amount: number;
+  bus_stop_id: string | null; // null: not on the bus that month
+}
+
+/** A student's bus arrangement from a date (student_transport_periods). */
+export interface TransportPeriod {
+  id?: string;
+  enrollment_id?: string;
+  effective_from: string;     // YYYY-MM-DD
+  has_transport: boolean;
+  bus_stop_id: string | null;
+  transport_direction: TransportDirection;
+  transport_fee_override: number | string | null;
+  source?: string;
+  note?: string | null;
+  recorded_by?: string | null;
+  created_at?: string;
 }
 
 export type EffectiveFeeLine =
@@ -855,6 +885,9 @@ export interface FeePayment {
   source: 'erp_native' | 'historical_import';
   import_batch_id: string | null;
   source_receipt_no: string | null;
+  // Migration 139 — rows recorded together as one collection (several bus
+  // months in one payment); null for a payment recorded on its own.
+  payment_group_id?: string | null;
   created_at: string;
   updated_at: string;
 }

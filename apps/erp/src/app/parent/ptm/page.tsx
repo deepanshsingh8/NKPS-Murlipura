@@ -17,12 +17,14 @@ import {
 } from "@nkps/shared/components/ui/select";
 import { Badge } from "@nkps/shared/components/ui/badge";
 import {
-  Loader2,
   MessageSquare,
   CheckCircle2,
   XCircle,
   User,
 } from "lucide-react";
+import { PageHandoff } from "@/components/portal/PageHandoff";
+import { MeetingsSkeleton, PtmSkeleton } from "@/components/portal/skeletons";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 
 interface ChildOption {
   student_id: string;
@@ -197,17 +199,11 @@ export default function ParentPtmPage() {
     return m;
   }, [examTypes]);
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-8 w-8 animate-spin text-navy-900 dark:text-white" />
-      </div>
-    );
-  }
+  if (loading) return <PageHandoff loading skeleton={<PtmSkeleton />} />;
 
   const activeChild = children.find((c) => c.student_id === selectedChild);
 
-  return (
+  const content = (
     <div className="space-y-6">
       <div>
         <h1 className="font-heading text-2xl font-bold text-navy-900 dark:text-white">
@@ -284,88 +280,86 @@ export default function ParentPtmPage() {
                 </CardTitle>
               </CardHeader>
               <CardContent>
-                {loadingNotes ? (
-                  <div className="flex items-center justify-center h-32">
-                    <Loader2 className="h-6 w-6 animate-spin text-navy-900 dark:text-white" />
-                  </div>
-                ) : notes.length === 0 ? (
-                  <p className="text-sm text-gray-500 dark:text-gray-400 py-4">
-                    No meetings recorded yet.
-                  </p>
-                ) : (
-                  <div className="space-y-4">
-                    {notes.map((n) => (
-                      <div
-                        key={n.id}
-                        className="rounded-lg border border-gray-200 dark:border-gray-800 p-4"
-                      >
-                        <div className="flex items-center justify-between gap-3 flex-wrap mb-3">
-                          <div className="flex items-center gap-3">
-                            <span className="font-medium text-navy-900 dark:text-white">
-                              {fmtDate(n.meeting_date)}
-                            </span>
-                            {n.attendance === "present" ? (
-                              <Badge
-                                variant="outline"
-                                className="bg-green-50 dark:bg-green-950/30 text-green-700 dark:text-green-400 border-green-200 dark:border-green-800"
-                              >
-                                <CheckCircle2 className="h-3 w-3 mr-1" />
-                                Present
+                <SkeletonHandoff loading={loadingNotes} skeleton={<MeetingsSkeleton />}>
+                  {notes.length === 0 ? (
+                    <p className="text-sm text-gray-500 dark:text-gray-400 py-4">
+                      No meetings recorded yet.
+                    </p>
+                  ) : (
+                    <div className="space-y-4">
+                      {notes.map((n) => (
+                        <div
+                          key={n.id}
+                          className="rounded-lg border border-gray-200 dark:border-gray-800 p-4"
+                        >
+                          <div className="flex items-center justify-between gap-3 flex-wrap mb-3">
+                            <div className="flex items-center gap-3">
+                              <span className="font-medium text-navy-900 dark:text-white">
+                                {fmtDate(n.meeting_date)}
+                              </span>
+                              {n.attendance === "present" ? (
+                                <Badge
+                                  variant="outline"
+                                  className="bg-green-50 dark:bg-green-950/30 text-green-700 dark:text-green-400 border-green-200 dark:border-green-800"
+                                >
+                                  <CheckCircle2 className="h-3 w-3 mr-1" />
+                                  Present
+                                </Badge>
+                              ) : (
+                                <Badge
+                                  variant="outline"
+                                  className="bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-400 border-red-200 dark:border-red-800"
+                                >
+                                  <XCircle className="h-3 w-3 mr-1" />
+                                  Absent
+                                </Badge>
+                              )}
+                            </div>
+                            {n.exam_type_id &&
+                            examNameById.has(n.exam_type_id) ? (
+                              <Badge variant="outline">
+                                {examNameById.get(n.exam_type_id)}
                               </Badge>
-                            ) : (
-                              <Badge
-                                variant="outline"
-                                className="bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-400 border-red-200 dark:border-red-800"
-                              >
-                                <XCircle className="h-3 w-3 mr-1" />
-                                Absent
-                              </Badge>
-                            )}
+                            ) : null}
                           </div>
-                          {n.exam_type_id &&
-                          examNameById.has(n.exam_type_id) ? (
-                            <Badge variant="outline">
-                              {examNameById.get(n.exam_type_id)}
-                            </Badge>
+
+                          {n.teacher_remarks ? (
+                            <div className="mb-2">
+                              <span className="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+                                Teacher remarks
+                              </span>
+                              <p className="text-sm text-navy-900 dark:text-white mt-1 whitespace-pre-line">
+                                {n.teacher_remarks}
+                              </p>
+                            </div>
+                          ) : null}
+
+                          {n.parent_remarks ? (
+                            <div className="mb-2">
+                              <span className="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+                                Parent remarks
+                              </span>
+                              <p className="text-sm text-navy-900 dark:text-white mt-1 whitespace-pre-line">
+                                {n.parent_remarks}
+                              </p>
+                            </div>
+                          ) : null}
+
+                          {n.action_points ? (
+                            <div>
+                              <span className="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+                                Action points
+                              </span>
+                              <p className="text-sm text-navy-900 dark:text-white mt-1 whitespace-pre-line">
+                                {n.action_points}
+                              </p>
+                            </div>
                           ) : null}
                         </div>
-
-                        {n.teacher_remarks ? (
-                          <div className="mb-2">
-                            <span className="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wide">
-                              Teacher remarks
-                            </span>
-                            <p className="text-sm text-navy-900 dark:text-white mt-1 whitespace-pre-line">
-                              {n.teacher_remarks}
-                            </p>
-                          </div>
-                        ) : null}
-
-                        {n.parent_remarks ? (
-                          <div className="mb-2">
-                            <span className="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wide">
-                              Parent remarks
-                            </span>
-                            <p className="text-sm text-navy-900 dark:text-white mt-1 whitespace-pre-line">
-                              {n.parent_remarks}
-                            </p>
-                          </div>
-                        ) : null}
-
-                        {n.action_points ? (
-                          <div>
-                            <span className="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wide">
-                              Action points
-                            </span>
-                            <p className="text-sm text-navy-900 dark:text-white mt-1 whitespace-pre-line">
-                              {n.action_points}
-                            </p>
-                          </div>
-                        ) : null}
-                      </div>
-                    ))}
-                  </div>
-                )}
+                      ))}
+                    </div>
+                  )}
+                </SkeletonHandoff>
               </CardContent>
             </Card>
           ) : null}
@@ -373,4 +367,6 @@ export default function ParentPtmPage() {
       )}
     </div>
   );
+
+  return <PageHandoff skeleton={<PtmSkeleton />}>{content}</PageHandoff>;
 }

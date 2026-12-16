@@ -3,6 +3,8 @@
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { createClient } from "@nkps/shared/lib/supabase/client";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { TableSkeleton } from "@/components/admin/TableSkeleton";
 import {
   Table,
   TableBody,
@@ -19,7 +21,7 @@ import {
 } from "@nkps/shared/components/ui/data-table";
 import { TableExportButton } from "@nkps/shared/components/ui/table-export-button";
 import { toast } from "sonner";
-import { Loader2, Info, Bus as BusIcon } from "lucide-react";
+import { Info, Bus as BusIcon } from "lucide-react";
 import type { Bus } from "@nkps/shared/types";
 
 interface DriverRow {
@@ -192,11 +194,8 @@ export default function TransportDriversPage() {
       </div>
 
       <div className="erp-table-container p-4 sm:p-6">
-        {loading ? (
-          <div className="flex justify-center py-12">
-            <Loader2 className="h-6 w-6 animate-spin text-gray-400 dark:text-gray-500" />
-          </div>
-        ) : rows.length === 0 ? (
+        <SkeletonHandoff loading={loading} skeleton={<TableSkeleton toolbar columns={5} />}>
+        {() => rows.length === 0 ? (
           <p className="text-center py-12 text-gray-500 dark:text-gray-400">
             No bus drivers found. Add staff with category &ldquo;Bus Driver&rdquo;
             under People → Staff.
@@ -263,6 +262,7 @@ export default function TransportDriversPage() {
           </Table>
           </>
         )}
+        </SkeletonHandoff>
       </div>
     </div>
   );

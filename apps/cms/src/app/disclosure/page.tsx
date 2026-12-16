@@ -34,6 +34,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@nkps/shared/components/ui/select";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import { toast } from "sonner";
 import {
   Loader2,
@@ -65,6 +68,57 @@ const TABS: { key: TabKey; label: string }[] = [
   { key: "staff", label: "D. Staff (Teaching)" },
   { key: "infrastructure", label: "E. Infrastructure" },
 ];
+
+function FieldsSkeleton({ rows }: { rows: number }) {
+  return (
+    <div className="erp-table-container animate-pulse p-4 sm:p-6">
+      <div className="space-y-4">
+        {Array.from({ length: rows }, (_, i) => (
+          <div
+            key={i}
+            className="space-y-1.5 border-b border-gray-100 pb-4 last:border-0 last:pb-0 dark:border-gray-800"
+          >
+            <div className="h-4 w-40 rounded bg-gray-200 dark:bg-muted" />
+            <div className="h-11 rounded-lg bg-gray-200 sm:h-8 dark:bg-muted" />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function DisclosureSkeleton({ tab }: { tab: TabKey }) {
+  if (tab === "documents") {
+    return (
+      <div className="space-y-4">
+        {[1, 2, 3].map((i) => (
+          <div key={i} className="erp-table-container animate-pulse p-5">
+            <div className="mb-3 flex items-center gap-3">
+              <div className="h-9 w-9 shrink-0 rounded-lg bg-gray-200 dark:bg-muted" />
+              <div className="flex-1 space-y-2">
+                <div className="h-4 w-1/2 rounded bg-gray-200 dark:bg-muted" />
+                <div className="h-3 w-24 rounded bg-gray-200 dark:bg-muted" />
+              </div>
+            </div>
+            <div className="h-32 rounded-xl bg-gray-200 dark:bg-muted" />
+          </div>
+        ))}
+      </div>
+    );
+  }
+  if (tab === "result_academics") {
+    return (
+      <div className="space-y-6">
+        <FieldsSkeleton rows={4} />
+        <div className="erp-table-container animate-pulse p-4 sm:p-6">
+          <div className="mb-4 h-7 w-2/3 rounded bg-gray-200 dark:bg-muted" />
+          <div className="h-40 rounded-lg bg-gray-200 dark:bg-muted" />
+        </div>
+      </div>
+    );
+  }
+  return <FieldsSkeleton rows={8} />;
+}
 
 export default function AdminDisclosurePage() {
   const [activeTab, setActiveTab] = useState<TabKey>("general");
@@ -132,28 +186,25 @@ export default function AdminDisclosurePage() {
         ))}
       </div>
 
-      {loading ? (
-        <div className="flex justify-center py-12">
-          <Loader2 className="h-6 w-6 animate-spin text-gray-400" />
-        </div>
-      ) : (
-        <>
-          {activeTab === "documents" ? (
-            <DocumentsTab
-              documents={documents}
-              onRefresh={fetchData}
-            />
-          ) : activeTab === "result_academics" ? (
-            <ResultAcademicsTab
-              items={filteredItems}
-              boardResults={boardResults}
-              onRefresh={fetchData}
-            />
-          ) : (
-            <TextItemsTab items={filteredItems} onRefresh={fetchData} />
-          )}
-        </>
-      )}
+      <SkeletonHandoff
+        loading={loading}
+        skeleton={<DisclosureSkeleton tab={activeTab} />}
+      >
+        {activeTab === "documents" ? (
+          <DocumentsTab
+            documents={documents}
+            onRefresh={fetchData}
+          />
+        ) : activeTab === "result_academics" ? (
+          <ResultAcademicsTab
+            items={filteredItems}
+            boardResults={boardResults}
+            onRefresh={fetchData}
+          />
+        ) : (
+          <TextItemsTab items={filteredItems} onRefresh={fetchData} />
+        )}
+      </SkeletonHandoff>
     </div>
   );
 }
@@ -271,6 +322,7 @@ function DocumentsTab({
   onRefresh: () => Promise<void>;
 }) {
   const [uploadingKey, setUploadingKey] = useState<string | null>(null);
+  const [removingKey, setRemovingKey] = useState<string | null>(null);
   const [pendingFiles, setPendingFiles] = useState<Record<string, File | null>>(
     {}
   );
@@ -310,9 +362,13 @@ function DocumentsTab({
 
   const handleDelete = async (doc: DisclosureDocument) => {
     if (!doc.file_url) return;
-    if (!confirm(`Remove the uploaded file for "${doc.label}"?`)) return;
+    const ok = await confirmAction({
+      title: `Remove the uploaded file for "${doc.label}"?`,
+      confirmLabel: "Remove file",
+    });
+    if (!ok) return;
 
-    setUploadingKey(doc.doc_key);
+    setRemovingKey(doc.doc_key);
     try {
       const res = await adminDelete("/api/disclosure-documents", {
         id: doc.id,
@@ -328,7 +384,7 @@ function DocumentsTab({
     } catch {
       toast.error("Failed to remove");
     }
-    setUploadingKey(null);
+    setRemovingKey(null);
   };
 
   return (
@@ -377,10 +433,10 @@ function DocumentsTab({
                     size="sm"
                     variant="ghost"
                     onClick={() => handleDelete(doc)}
-                    disabled={uploadingKey === doc.doc_key}
+                    disabled={uploadingKey === doc.doc_key || removingKey === doc.doc_key}
                     className="text-red-500 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/30"
                   >
-                    {uploadingKey === doc.doc_key ? (
+                    {removingKey === doc.doc_key ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
                     ) : (
                       <Trash2 className="h-4 w-4" />
@@ -412,20 +468,18 @@ function DocumentsTab({
                 hint="PDF, JPG, or PNG. Max 10MB."
               />
             </div>
-            <Button
+            <ProgressButton
               onClick={() => handleUpload(doc)}
+              pending={uploadingKey === doc.doc_key}
+              pendingLabel="Uploading…"
               disabled={
-                !pendingFiles[doc.doc_key] || uploadingKey === doc.doc_key
+                !pendingFiles[doc.doc_key] || removingKey === doc.doc_key
               }
               className="bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900"
             >
-              {uploadingKey === doc.doc_key ? (
-                <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-              ) : (
-                <Upload className="h-4 w-4 mr-2" />
-              )}
+              <Upload className="h-4 w-4 mr-2" />
               {doc.file_url ? "Replace" : "Upload"}
-            </Button>
+            </ProgressButton>
           </div>
         </div>
       ))}
@@ -535,7 +589,11 @@ function ResultAcademicsTab({
   };
 
   const handleDelete = async (id: string) => {
-    if (!confirm("Delete this board result entry?")) return;
+    const ok = await confirmAction({
+      title: "Delete this board result entry?",
+      confirmLabel: "Delete result",
+    });
+    if (!ok) return;
     const result = await adminApi({
       action: "delete",
       table: "disclosure_board_results",

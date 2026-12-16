@@ -127,10 +127,12 @@ export function isFeatureKey(value: unknown): value is FeatureKey {
 }
 
 // Routes editors can never access in apps/erp, regardless of permissions.
-// (Prevents self-elevation via /administration/users; locks down master
+// (Prevents self-elevation via /administration/users; keeps the audit log —
+// which records the admins' own actions — to admins; locks down master
 // config screens.)
 export const ADMIN_ONLY_PREFIXES = [
   "/administration/users",
+  "/administration/audit-log",
   "/registrations",
   "/exams/grade-master",
   "/exams/header-footer",
@@ -168,7 +170,9 @@ const PATH_FEATURE_OVERRIDES: ReadonlyArray<readonly [string, FeatureKey]> = [
   ["/people/teachers", "staff"],
   // Elective slots are subject configuration for XI–XII.
   ["/academics/electives", "subjects"],
-  // Timetable tooling that lives outside /timetable's own href.
+  // Timetable tooling that lives outside /timetable's own href, and the
+  // Setup & Checks hub that gathers it.
+  ["/timetable/setup", "timetable"],
   ["/timetable/clashes", "timetable"],
   ["/timetable/templates", "timetable"],
   ["/timetable/generate", "timetable"],

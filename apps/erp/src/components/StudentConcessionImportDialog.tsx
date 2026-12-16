@@ -10,6 +10,7 @@ import {
   DialogTrigger,
 } from "@nkps/shared/components/ui/dialog";
 import { Button } from "@nkps/shared/components/ui/button";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
 import { Label } from "@nkps/shared/components/ui/label";
 import { Badge } from "@nkps/shared/components/ui/badge";
 import {
@@ -23,7 +24,7 @@ import {
 import { adminFetch } from "@nkps/shared/lib/admin-api";
 import { csvEscape } from "@nkps/shared/lib/utils";
 import { toast } from "sonner";
-import { Loader2, Percent, AlertCircle, CheckCircle2 } from "lucide-react";
+import { Percent, AlertCircle, CheckCircle2 } from "lucide-react";
 
 interface RowVerdict {
   source_row: number;
@@ -218,10 +219,14 @@ export function StudentConcessionImportDialog({
           </div>
 
           {!preview && (
-            <Button onClick={handlePreview} disabled={!file || loading}>
-              {loading && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+            <ProgressButton
+              pending={loading}
+              pendingLabel="Reading file…"
+              onClick={handlePreview}
+              disabled={!file}
+            >
               Preview
-            </Button>
+            </ProgressButton>
           )}
 
           {preview && (
@@ -302,11 +307,15 @@ export function StudentConcessionImportDialog({
               </div>
 
               <div className="flex items-center gap-2">
-                <Button onClick={handleCommit} disabled={committing || errors > 0}>
-                  {committing && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+                <ProgressButton
+                  pending={committing}
+                  pendingLabel="Recording…"
+                  onClick={handleCommit}
+                  disabled={errors > 0}
+                >
                   Record {preview.summary.total - errors} concession
                   {preview.summary.total - errors === 1 ? "" : "s"}
-                </Button>
+                </ProgressButton>
                 <Button variant="outline" onClick={reset} disabled={committing}>
                   Choose a different file
                 </Button>

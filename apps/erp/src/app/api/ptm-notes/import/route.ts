@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@nkps/shared/lib/supabase/server";
-import { createAdminClient } from "@nkps/shared/lib/supabase/admin";
-import { getTeacherIdForUser, teacherCanAccessClass } from "@/lib/teacher-scope";
+import { teacherCanAccessClass } from "@/lib/teacher-scope";
+import { authorizeMarksCaller } from "@/lib/marks-entry";
 import * as XLSX from "xlsx";
+import { MAX_SPREADSHEET_BYTES, readUntrustedWorkbook } from "@nkps/shared/lib/xlsx-safe";
 
 interface ParsedRow {
   admission_no?: string;
@@ -69,33 +69,11 @@ function parseDateValue(raw: unknown): string | null {
 // Fields: file, class_id, exam_type_id (optional), dry_run ("true" | "false")
 // Returns: { summary, rows }. Commits only when dry_run=false AND all rows are valid.
 export async function POST(request: NextRequest) {
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const caller = await authorizeMarksCaller("ptm_notes");
+  if (!caller.ok) {
+    return NextResponse.json({ error: caller.error }, { status: caller.status });
   }
-
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("role")
-    .eq("id", user.id)
-    .single();
-  if (!profile) {
-    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-  }
-  if (profile.role !== "admin" && profile.role !== "teacher") {
-    const { data: perm } = await supabase
-      .from("editor_permissions")
-      .select("feature_key")
-      .eq("editor_id", user.id)
-      .eq("feature_key", "ptm_notes")
-      .maybeSingle();
-    if (!perm) {
-      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-    }
-  }
+  const { admin } = caller;
 
   let form: FormData;
   try {
@@ -116,6 +94,13 @@ export async function POST(request: NextRequest) {
   if (!(file instanceof File)) {
     return NextResponse.json({ error: "Missing file" }, { status: 400 });
   }
+  // Cap before the buffer is read — SheetJS needs the whole file in memory.
+  if (file.size > MAX_SPREADSHEET_BYTES) {
+    return NextResponse.json(
+      { error: `File too large. Maximum upload size is ${MAX_SPREADSHEET_BYTES / 1024 / 1024} MB.` },
+      { status: 413 }
+    );
+  }
   if (!classId) {
     return NextResponse.json({ error: "class_id is required" }, { status: 400 });
   }
@@ -124,18 +109,17 @@ export async function POST(request: NextRequest) {
   // or are class teacher of. Admins and ptm_notes-editors skip this (they
   // passed the role/grant gate above). Without it, any teacher could pass an
   // arbitrary class_id and write notes for a class they have no relation to.
-  if (profile.role === "teacher") {
-    const admin = createAdminClient();
-    const teacherId = await getTeacherIdForUser(admin, user.id);
-    if (!teacherId || !(await teacherCanAccessClass(admin, teacherId, classId))) {
-      return NextResponse.json(
-        { error: "You can only import PTM notes for your own classes" },
-        { status: 403 }
-      );
-    }
+  if (
+    caller.teacherId &&
+    !(await teacherCanAccessClass(admin, caller.teacherId, classId))
+  ) {
+    return NextResponse.json(
+      { error: "You can only import PTM notes for your own classes" },
+      { status: 403 }
+    );
   }
 
-  const { data: enrollments } = await supabase
+  const { data: enrollments } = await admin
     .from("student_enrollments")
     .select("student_id, roll_number, students(full_name, admission_no)")
     .eq("class_id", classId)
@@ -173,7 +157,7 @@ export async function POST(request: NextRequest) {
   const buf = await file.arrayBuffer();
   let workbook: XLSX.WorkBook;
   try {
-    workbook = XLSX.read(new Uint8Array(buf), { type: "array", cellDates: true });
+    workbook = readUntrustedWorkbook(buf, { cellDates: true });
   } catch (err) {
     console.error("XLSX parse error:", err);
     return NextResponse.json({ error: "Could not parse file" }, { status: 400 });
@@ -272,8 +256,13 @@ export async function POST(request: NextRequest) {
       };
     }
 
-    let match = admission ? byAdmission.get(admission) : undefined;
-    if (!match && roll) match = byRoll.get(roll);
+    // Roll number is only used when the row has no admission number, so a
+    // mistyped one is reported instead of landing on another student.
+    const match = admission
+      ? byAdmission.get(admission)
+      : roll
+        ? byRoll.get(roll)
+        : undefined;
     if (!match) {
       return {
         ...base,
@@ -319,19 +308,43 @@ export async function POST(request: NextRequest) {
     });
   }
 
+  // A blank cell means "nothing to say", not "erase what was recorded", so
+  // whatever a note for that student and date already holds is kept.
+  const existing = new Map<string, Record<string, string | null>>();
+  const ids = appliedRows.map((r) => r.matched_student_id!);
+  for (let i = 0; i < ids.length; i += 150) {
+    const { data, error: readErr } = await admin
+      .from("ptm_notes")
+      .select(
+        "student_id, meeting_date, exam_type_id, teacher_remarks, parent_remarks, action_points"
+      )
+      .in("student_id", ids.slice(i, i + 150))
+      .in("meeting_date", [...new Set(appliedRows.map((r) => r.meeting_date))]);
+    if (readErr) {
+      console.error("[ptm-notes.import.POST] existing notes:", readErr);
+      return NextResponse.json(
+        { error: "Could not check the notes already saved. Nothing was imported." },
+        { status: 500 }
+      );
+    }
+    for (const n of data) existing.set(`${n.student_id}|${n.meeting_date}`, n);
+  }
+  const kept = (r: (typeof appliedRows)[number], field: string) =>
+    existing.get(`${r.matched_student_id}|${r.meeting_date}`)?.[field] ?? null;
+
   // Commit path — upsert in one call.
   const records = appliedRows.map((r) => ({
     student_id: r.matched_student_id!,
-    exam_type_id: examTypeId,
+    exam_type_id: examTypeId ?? kept(r, "exam_type_id"),
     meeting_date: r.meeting_date,
     attendance: r.attendance,
-    teacher_remarks: r.teacher_remarks ?? null,
-    parent_remarks: r.parent_remarks ?? null,
-    action_points: r.action_points ?? null,
-    recorded_by: user.id,
+    teacher_remarks: r.teacher_remarks ?? kept(r, "teacher_remarks"),
+    parent_remarks: r.parent_remarks ?? kept(r, "parent_remarks"),
+    action_points: r.action_points ?? kept(r, "action_points"),
+    recorded_by: caller.userId,
   }));
 
-  const { error } = await supabase
+  const { error } = await admin
     .from("ptm_notes")
     .upsert(records, { onConflict: "student_id,meeting_date" });
 

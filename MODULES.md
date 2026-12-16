@@ -93,6 +93,14 @@ Storage bucket: `avatars`.
 
 - `transfer_certificates.student_id` → `students(id)` (ON DELETE SET NULL — TCs survive student deletion). For CMS-only deployments, skip the FK constraint.
 - `staff_members` rows can be linked to `teachers` in ERP deployments.
+- **`audit_log`** *(migration 134, `base/`)* — append-only record of privileged
+  actions: user create / delete / role change / password reset, editor grants,
+  registration approve / reject, and every write through either app's
+  `/api/admin` proxy (column names only, never values). Written by
+  `writeAuditLog()` on the service role; a trigger refuses UPDATE / DELETE /
+  TRUNCATE even for the service role; admins read it through RLS. A deployment
+  without the table loses only the log: `writeAuditLog()` reports the failure
+  and never blocks the action it describes.
 
 ## Local development
 

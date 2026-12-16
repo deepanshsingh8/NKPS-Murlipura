@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { verifyAdminOrEditorWithUser } from "@nkps/shared/lib/verify-admin";
 import type { FeatureKey } from "@nkps/shared/lib/permissions";
+import { friendlyDbError } from "@nkps/shared/lib/api-errors";
+import { writeAuditLog } from "@nkps/shared/lib/audit-log";
 import {
   ROW_DEPENDENCIES,
   countRowDependencies,
@@ -29,6 +31,13 @@ export interface AdminProxyConfig {
   // can always create. Used by the fees module to force edits/deletes of
   // recorded fee_payments through the approval workflow.
   editorRestrictedActions?: Partial<Record<string, ReadonlyArray<Exclude<ProxyAction, "insert">>>>;
+  // Per-table actions NOBODY may perform through this proxy — admins
+  // included — because a dedicated route does the same write with the
+  // checks and the audit row this generic handler cannot. Returns 403 with
+  // `{ code: 'USE_AUDITED_ROUTE' }`. Used for fee_payments: recording,
+  // correcting, refunding and deleting a payment all have their own routes,
+  // and a proxy write would change money records with no trail.
+  auditedRouteActions?: Partial<Record<string, ReadonlyArray<ProxyAction>>>;
   // Escape hatch for tables owned by one module but partially written by
   // another. `student_enrollments` belongs to the students module, yet the
   // transport screen updates only its transport columns — without this, an
@@ -49,6 +58,7 @@ export function createAdminProxyHandler(config: AdminProxyConfig) {
     tableFeatureKey,
     allowedColumns,
     editorRestrictedActions,
+    auditedRouteActions,
     columnScopedFeatureKeys,
   } = config;
   const allowedTables = Object.keys(allowedColumns);
@@ -78,6 +88,19 @@ export function createAdminProxyHandler(config: AdminProxyConfig) {
 
       if (!allowedTables.includes(table)) {
         return NextResponse.json({ error: "Table not allowed" }, { status: 403 });
+      }
+
+      if (auditedRouteActions?.[table]?.includes(action)) {
+        return NextResponse.json(
+          {
+            error:
+              "This record can only be changed from its own screen, which keeps an audit trail.",
+            code: "USE_AUDITED_ROUTE",
+            table,
+            action,
+          },
+          { status: 403 }
+        );
       }
 
       const featureKey = tableFeatureKey[table];
@@ -282,19 +305,40 @@ export function createAdminProxyHandler(config: AdminProxyConfig) {
         }
         // Don't echo Supabase's error.message — it can leak column/table names
         // and constraint hints. The detailed log above is enough for debugging.
+        const friendly = friendlyDbError(result.error, action);
         return NextResponse.json(
-          { error: "Operation failed. Please check your input and try again." },
-          { status: 500 }
+          { error: friendly.message },
+          { status: friendly.status ?? 500 }
         );
       }
 
-      // Cheap structured audit trail. Real audit_log table is the bigger fix
-      // tracked separately in the bug audit (H22 follow-up).
-      console.info(
-        `[admin-proxy] ok actor=${user.id} table=${table} action=${action} match=${
-          match ? `${match.column}=${match.value}` : "(none)"
-        }`
-      );
+      // Audit trail (migration 134). Column NAMES only, never their values:
+      // the proxy writes fee amounts, phone numbers and addresses, and the log
+      // must not become a second copy of them. The match value is recorded
+      // only when it is the row's id, for the same reason.
+      const rows = Array.isArray(result.data)
+        ? (result.data as Array<{ id?: unknown }>)
+        : [];
+      const matchedById = Boolean(match && match.column === "id");
+      const insertedId =
+        action === "insert" && rows.length === 1 ? rows[0]?.id : undefined;
+      await writeAuditLog(admin, {
+        actorId: user.id,
+        actorRole: role,
+        action: `admin_proxy.${action as ProxyAction}`,
+        targetTable: table,
+        targetId: matchedById
+          ? String(match.value)
+          : typeof insertedId === "string" || typeof insertedId === "number"
+            ? insertedId
+            : null,
+        details: {
+          columns: data && typeof data === "object" ? Object.keys(data) : [],
+          ...(match && !matchedById ? { match_column: match.column } : {}),
+          ...(action !== "delete" ? { rows: rows.length } : {}),
+        },
+        request,
+      });
       return NextResponse.json({ success: true, data: result.data });
     } catch {
       return NextResponse.json(

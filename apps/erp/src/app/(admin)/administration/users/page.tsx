@@ -37,14 +37,18 @@ import {
 } from "@nkps/shared/components/ui/data-table";
 import { TableExportButton } from "@nkps/shared/components/ui/table-export-button";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@nkps/shared/components/ui/tabs";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { HoldButton } from "@nkps/shared/components/ui/hold-button";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import { LinkHealthPanel } from "@/components/admin/LinkHealthPanel";
+import { TableSkeleton } from "@/components/admin/TableSkeleton";
 import { toast } from "sonner";
+import { MIN_PASSWORD_LENGTH } from "@nkps/shared/lib/password-policy";
 import {
   Plus,
   Trash2,
   Loader2,
-  Search,
-  Copy,
+    Copy,
   UserPlus,
   ShieldCheck,
   Users,
@@ -56,12 +60,14 @@ import {
   Eye,
 } from "lucide-react";
 import { adminFetch } from "@nkps/shared/lib/admin-api";
+import { useIsSuperAdmin } from "@nkps/shared/hooks/useIsAdmin";
 import type { Profile, UserRole, RegistrationRequest, RegistrationStatus } from "@nkps/shared/types";
 import { EditorPermissionsDialog } from "@/components/EditorPermissionsDialog";
 import {
   TempPasswordDialog,
   type TempPasswordTarget,
 } from "@/components/TempPasswordDialog";
+import { SearchInput } from "@nkps/shared/components/ui/search-input";
 
 const ROLES: UserRole[] = ["admin", "staff", "teacher", "student", "parent"];
 
@@ -109,7 +115,17 @@ export default function AdminUsersPage() {
   const [regLoading, setRegLoading] = useState(true);
   const [regSearch, setRegSearch] = useState("");
   const [regSubTab, setRegSubTab] = useState("pending");
-  const [processingId, setProcessingId] = useState<string | null>(null);
+  // Every request with an approve/reject in flight. A single id here let a
+  // second click clear the first row's spinner and re-enable its buttons
+  // mid-request, inviting a double approval.
+  const [processingIds, setProcessingIds] = useState<Set<string>>(new Set());
+  const markProcessing = (id: string, on: boolean) =>
+    setProcessingIds((prev) => {
+      const next = new Set(prev);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
+    });
   // Admin password reset: the row currently being reset, and the credential to
   // hand over once it is. Held in state rather than a toast because it must
   // stay on screen until the admin has copied it — it is never shown again.
@@ -118,6 +134,7 @@ export default function AdminUsersPage() {
     name: string;
     email: string;
     password: string;
+    emailDelivered: boolean;
     emailWarning: string | null;
     flagWarning: string | null;
   } | null>(null);
@@ -127,10 +144,13 @@ export default function AdminUsersPage() {
   const [rejectTargetId, setRejectTargetId] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState("");
 
-  // Approve success dialog
-  const [approveDialogOpen, setApproveDialogOpen] = useState(false);
-  const [approvePassword, setApprovePassword] = useState<string | null>(null);
-  const [approvedName, setApprovedName] = useState("");
+  // Approvals whose set-password email failed, with the one-time password to
+  // hand over instead. A list, not one slot: approving several in a row used
+  // to overwrite the first password with the second, and it is never shown
+  // again once the dialog closes.
+  const [fallbackPasswords, setFallbackPasswords] = useState<
+    Array<{ id: string; name: string; email: string; password: string }>
+  >([]);
 
   // Temporary-password dialog (reveal / issue credentials for accounts that
   // never received a welcome email)
@@ -304,10 +324,11 @@ export default function AdminUsersPage() {
       toast.success("User created successfully");
       if (data.email_warning) {
         toast.warning(data.email_warning, { duration: 10000 });
-        // Email delivery failed — show password so admin can share manually.
+        // Email delivery failed — show the generated password so the admin can
+        // hand it over. (Absent when the admin typed one: they already have it.)
         setGeneratedPassword(data.generated_password ?? null);
       } else {
-        toast.success("Login details sent to the user via email");
+        toast.success("A link to set their password was emailed to the user");
       }
       // L16 — surface the auto-created staff_members default so the admin
       // remembers to recategorize ('tgt' / '—' is rarely the right slot).
@@ -348,13 +369,17 @@ export default function AdminUsersPage() {
 
   const handleDeactivate = async (profile: Profile) => {
     const newStatus = !profile.is_active;
-    const { error } = await supabase
-      .from("profiles")
-      .update({ is_active: newStatus })
-      .eq("id", profile.id);
-
-    if (error) {
-      toast.error("Failed to update user status");
+    // Through the API: migration 061 lets the browser client update only
+    // full_name / phone / avatar_url on profiles, so a direct UPDATE here was
+    // refused at the column grant.
+    const res = await adminFetch("/api/users", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: profile.id, is_active: newStatus }),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      toast.error(data.error || "Failed to update user status");
       return;
     }
 
@@ -364,6 +389,55 @@ export default function AdminUsersPage() {
     await fetchProfiles();
   };
 
+  // Super admin (migration 135): the one extra right to refund fee payments
+  // and approve refund requests. Only a super admin may grant it — except
+  // while nobody holds it yet, when any admin may set the first one.
+  const isSuperAdmin = useIsSuperAdmin();
+  const superAdminCount = profiles.filter((p) => p.is_super_admin).length;
+  const canManageSuperAdmin = isSuperAdmin === true || superAdminCount === 0;
+  const [superBusyId, setSuperBusyId] = useState<string | null>(null);
+  const handleSuperAdminToggle = async (profile: Profile) => {
+    const wanted = !profile.is_super_admin;
+    if (
+      !(await confirmAction(
+        wanted
+          ? {
+              title: `Make ${profile.full_name} a super admin?`,
+              description:
+                "They will be able to refund fee payments and approve refund requests.",
+              confirmLabel: "Grant super admin",
+              hold: false,
+            }
+          : {
+              title: `Revoke super admin from ${profile.full_name}?`,
+              description:
+                "They will no longer be able to refund or approve refunds.",
+              confirmLabel: "Revoke super admin",
+              hold: false,
+            }
+      ))
+    ) {
+      return;
+    }
+    setSuperBusyId(profile.id);
+    try {
+      const res = await adminFetch("/api/users", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: profile.id, is_super_admin: wanted }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || "Failed to update super admin");
+        return;
+      }
+      toast.success(wanted ? "Super admin granted" : "Super admin revoked");
+      await fetchProfiles();
+    } finally {
+      setSuperBusyId(null);
+    }
+  };
+
   // Admin-initiated password reset. The self-service "Forgot password" flow
   // mails a link and is the right path when mail is working; this one does not
   // depend on mail at all, so it still works when it is not. The new password
@@ -371,9 +445,13 @@ export default function AdminUsersPage() {
   // why that trade is made.
   const handleResetPassword = async (profile: Profile) => {
     if (
-      !confirm(
-        `Reset the password for ${profile.full_name}?\n\nTheir current password stops working immediately. You will be shown a temporary one to give them, and they must set their own at next login.`
-      )
+      !(await confirmAction({
+        title: `Reset the password for ${profile.full_name}?`,
+        description:
+          "Their current password stops working immediately. They will be emailed a link to set a new one, and you will be shown a temporary password to give them in person in case the email doesn't reach them.",
+        confirmLabel: "Reset password",
+        hold: false,
+      }))
     )
       return;
 
@@ -395,6 +473,7 @@ export default function AdminUsersPage() {
         name: (data.full_name as string) || profile.full_name,
         email: (data.email as string) || profile.email || "",
         password: data.temporary_password as string,
+        emailDelivered: data.email_delivered === true,
         emailWarning: (data.email_warning as string | null) ?? null,
         flagWarning: (data.flag_warning as string | null) ?? null,
       });
@@ -406,7 +485,15 @@ export default function AdminUsersPage() {
   };
 
   const handleDelete = async (profile: Profile) => {
-    if (!confirm(`Delete ${profile.full_name}? This removes their login and all profile data. This cannot be undone.`)) return;
+    if (
+      !(await confirmAction({
+        title: `Delete ${profile.full_name}?`,
+        description:
+          "This removes their login and all profile data. This cannot be undone.",
+        confirmLabel: "Delete user",
+      }))
+    )
+      return;
 
     try {
       const res = await adminFetch("/api/users", {
@@ -431,7 +518,8 @@ export default function AdminUsersPage() {
 
   // Registration handlers
   const handleApprove = async (id: string, name: string) => {
-    setProcessingId(id);
+    if (processingIds.has(id)) return;
+    markProcessing(id, true);
     try {
       const res = await adminFetch("/api/registrations/approve", {
         method: "POST",
@@ -442,18 +530,23 @@ export default function AdminUsersPage() {
       const data = await res.json();
 
       if (!res.ok) {
-        toast.error(data.error || "Failed to approve registration");
+        // The coded failures explain what to do next and run to a few
+        // sentences — give the approver time to read them.
+        toast.error(data.error || "Failed to approve registration", {
+          duration: data.code ? 15000 : undefined,
+        });
         return;
       }
 
-      setApprovedName(name);
       if (data.email_delivered === false && data.generated_password) {
         // Fallback path — email failed, surface password so admin can share manually.
-        toast.warning("Registration approved, but sending the welcome email failed. Share the password below with the user.", { duration: 10000 });
-        setApprovePassword(data.generated_password);
-        setApproveDialogOpen(true);
+        toast.warning("Registration approved, but the set-password email couldn't be sent. Share the password below with the user.", { duration: 10000 });
+        setFallbackPasswords((prev) => [
+          ...prev.filter((p) => p.id !== id),
+          { id, name, email: data.email ?? "", password: data.generated_password },
+        ]);
       } else {
-        toast.success("Registration approved — login details sent via email");
+        toast.success("Registration approved — a set-password link was emailed");
       }
       if (data.link_warning) {
         toast.warning(data.link_warning, { duration: 12000 });
@@ -463,7 +556,7 @@ export default function AdminUsersPage() {
     } catch {
       toast.error("Failed to approve registration");
     } finally {
-      setProcessingId(null);
+      markProcessing(id, false);
     }
   };
 
@@ -475,14 +568,16 @@ export default function AdminUsersPage() {
 
   const handleReject = async () => {
     if (!rejectTargetId) return;
-    setProcessingId(rejectTargetId);
+    const targetId = rejectTargetId;
+    if (processingIds.has(targetId)) return;
+    markProcessing(targetId, true);
     setRejectDialogOpen(false);
 
     try {
       const res = await adminFetch("/api/registrations/reject", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: rejectTargetId, reason: rejectReason || undefined }),
+        body: JSON.stringify({ id: targetId, reason: rejectReason || undefined }),
       });
 
       const data = await res.json();
@@ -497,7 +592,7 @@ export default function AdminUsersPage() {
     } catch {
       toast.error("Failed to reject registration");
     } finally {
-      setProcessingId(null);
+      markProcessing(targetId, false);
       setRejectTargetId(null);
     }
   };
@@ -669,211 +764,233 @@ export default function AdminUsersPage() {
           {/* User tabs */}
           {["all", "admin", "staff", "teacher", "student", "parent"].map((tab) => (
             <TabsContent key={tab} value={tab}>
-              <div className="flex flex-col sm:flex-row gap-4 mb-6">
-                <div className="relative flex-1">
-                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400 dark:text-gray-500" />
-                  <Input
-                    placeholder="Search by name or email..."
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    className="pl-10 h-10 border-gray-200 dark:border-border focus:border-navy-900 focus:ring-navy-900 dark:focus:border-gold-500 dark:focus:ring-gold-500/20"
-                  />
-                </div>
-              </div>
+              <SearchInput
+                className="mb-6"
+                placeholder="Search people…"
+                hint="Search by name or email…"
+                value={search}
+                onValueChange={setSearch}
+              />
 
-              {loading ? (
-                <div className="flex justify-center py-12">
-                  <Loader2 className="h-6 w-6 animate-spin text-gray-400 dark:text-gray-500" />
-                </div>
-              ) : filteredProfiles.length === 0 ? (
-                <p className="text-center py-12 text-gray-500 dark:text-gray-400">
-                  No users found.
-                </p>
-              ) : (
-                <>
-                <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
-                  <TableFilterSummary
-                    ctl={profileTable}
-                    total={filteredProfiles.length}
-                    shown={profileTable.rows.length}
-                    className="mb-0 mr-auto"
-            />
-                  <TableExportButton
-                    ctl={profileTable}
-                    filename="user-accounts"
-                    title="User Accounts"
-                  />
-                </div>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <SortFilterHead ctl={profileTable} col="full_name" />
-                      <SortFilterHead ctl={profileTable} col="email" />
-                      <SortFilterHead ctl={profileTable} col="role" />
-                      <SortFilterHead ctl={profileTable} col="status" />
-                      <SortFilterHead ctl={profileTable} col="created" />
-                      <TableHead className="text-right">Actions</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {profileTable.rows.length === 0 && (
+              <SkeletonHandoff
+                loading={loading}
+                skeleton={<TableSkeleton columns={6} toolbar />}
+              >
+                {filteredProfiles.length === 0 ? (
+                  <p className="text-center py-12 text-gray-500 dark:text-gray-400">
+                    No users found.
+                  </p>
+                ) : (
+                  <>
+                  <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
+                    <TableFilterSummary
+                      ctl={profileTable}
+                      total={filteredProfiles.length}
+                      shown={profileTable.rows.length}
+                      className="mb-0 mr-auto"
+              />
+                    <TableExportButton
+                      ctl={profileTable}
+                      filename="user-accounts"
+                      title="User Accounts"
+                    />
+                  </div>
+                  <Table>
+                    <TableHeader>
                       <TableRow>
-                        <TableCell colSpan={6} className="py-10 text-center text-gray-500 dark:text-gray-400">
-                          No users match the column filters.
-                        </TableCell>
+                        <SortFilterHead ctl={profileTable} col="full_name" />
+                        <SortFilterHead ctl={profileTable} col="email" />
+                        <SortFilterHead ctl={profileTable} col="role" />
+                        <SortFilterHead ctl={profileTable} col="status" />
+                        <SortFilterHead ctl={profileTable} col="created" />
+                        <TableHead className="text-right">Actions</TableHead>
                       </TableRow>
-                    )}
-                    {profileTable.rows.map((profile) => (
-                      <TableRow key={profile.id}>
-                        <TableCell className="font-medium">
-                          {profile.full_name}
-                        </TableCell>
-                        <TableCell className="text-gray-600 dark:text-gray-300">
-                          {profile.email}
-                        </TableCell>
-                        <TableCell>
-                          <Select
-                            value={profile.role}
-                            onValueChange={(val) => val && handleRoleChange(profile, val as UserRole)}
-                          >
-                            <SelectTrigger className="h-7 w-28 border-0 bg-transparent p-0 shadow-none focus:ring-0">
+                    </TableHeader>
+                    <TableBody>
+                      {profileTable.rows.length === 0 && (
+                        <TableRow>
+                          <TableCell colSpan={6} className="py-10 text-center text-gray-500 dark:text-gray-400">
+                            No users match the column filters.
+                          </TableCell>
+                        </TableRow>
+                      )}
+                      {profileTable.rows.map((profile) => (
+                        <TableRow key={profile.id}>
+                          <TableCell className="font-medium">
+                            {profile.full_name}
+                          </TableCell>
+                          <TableCell className="text-gray-600 dark:text-gray-300">
+                            {profile.email}
+                          </TableCell>
+                          <TableCell>
+                            <Select
+                              value={profile.role}
+                              onValueChange={(val) => val && handleRoleChange(profile, val as UserRole)}
+                            >
+                              <SelectTrigger className="h-7 w-28 border-0 bg-transparent p-0 shadow-none focus:ring-0">
+                                <Badge
+                                  variant="secondary"
+                                  className={`${roleBadgeColors[profile.role]} cursor-pointer`}
+                                >
+                                  {profile.role}
+                                </Badge>
+                              </SelectTrigger>
+                              <SelectContent>
+                                {ROLES.map((r) => (
+                                  <SelectItem key={r} value={r}>
+                                    {r.charAt(0).toUpperCase() + r.slice(1)}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                            {profile.is_super_admin && (
                               <Badge
                                 variant="secondary"
-                                className={`${roleBadgeColors[profile.role]} cursor-pointer`}
+                                className="ml-1 bg-gold-100 text-gold-800 dark:bg-gold-900/30 dark:text-gold-300"
+                                title="Can refund fee payments and approve refund requests"
                               >
-                                {profile.role}
+                                Super
                               </Badge>
-                            </SelectTrigger>
-                            <SelectContent>
-                              {ROLES.map((r) => (
-                                <SelectItem key={r} value={r}>
-                                  {r.charAt(0).toUpperCase() + r.slice(1)}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                        </TableCell>
-                        <TableCell>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <Badge
-                              variant="secondary"
-                              className={
-                                profile.is_active
-                                  ? "bg-green-100 dark:bg-green-950/30 text-green-700 dark:text-green-400"
-                                  : "bg-gray-100 dark:bg-muted text-gray-500 dark:text-gray-400"
-                              }
-                            >
-                              {profile.is_active ? "Active" : "Inactive"}
-                            </Badge>
-                            {profile.must_change_password && (
+                            )}
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <Badge
                                 variant="secondary"
-                                className="bg-amber-100 dark:bg-amber-950/30 text-amber-700 dark:text-amber-400"
-                                title="This account is still on its temporary password"
+                                className={
+                                  profile.is_active
+                                    ? "bg-green-100 dark:bg-green-950/30 text-green-700 dark:text-green-400"
+                                    : "bg-gray-100 dark:bg-muted text-gray-500 dark:text-gray-400"
+                                }
                               >
-                                Temp password
+                                {profile.is_active ? "Active" : "Inactive"}
                               </Badge>
-                            )}
-                          </div>
-                        </TableCell>
-                        <TableCell className="text-gray-500 dark:text-gray-400">
-                          {new Date(profile.created_at).toLocaleDateString()}
-                        </TableCell>
-                        <TableCell className="text-right">
-                          <div className="flex items-center justify-end gap-2">
-                            {profile.must_change_password ? (
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                onClick={() => openTempPasswords([profile.id])}
-                                title="Show the temporary password so you can pass it on"
-                                className="border-amber-300 text-amber-700 hover:bg-amber-50 dark:border-amber-900/50 dark:text-amber-400 dark:hover:bg-amber-950/30"
-                              >
-                                <Eye className="h-4 w-4 mr-1" />
-                                Password
-                              </Button>
-                            ) : null}
-                            {(profile.role === "staff" || profile.role === "teacher") && (
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                onClick={() => {
-                                  setPermsTargetId(profile.id);
-                                  setPermsTargetName(profile.full_name);
-                                  setPermsDialogOpen(true);
-                                }}
-                              >
-                                <KeyRound className="h-4 w-4 mr-1" />
-                                Permissions
-                              </Button>
-                            )}
-                            {(profile.role === "student" || profile.role === "parent") && (
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                onClick={() => openLinkDialog(profile)}
-                                title="Link this account to a student record by admission number"
-                              >
-                                <Link2 className="h-4 w-4 mr-1" />
-                                {profile.role === "student" && profile.student_id
-                                  ? "Re-link"
-                                  : "Link record"}
-                              </Button>
-                            )}
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              onClick={() => handleResetPassword(profile)}
-                              disabled={resettingId === profile.id}
-                              title="Set a new temporary password and show it to you — works even when reset emails are not going out"
-                            >
-                              {resettingId === profile.id ? (
-                                <Loader2 className="h-4 w-4 mr-1 animate-spin" />
-                              ) : (
-                                <RotateCcwKey className="h-4 w-4 mr-1" />
+                              {profile.must_change_password && (
+                                <Badge
+                                  variant="secondary"
+                                  className="bg-amber-100 dark:bg-amber-950/30 text-amber-700 dark:text-amber-400"
+                                  title="This account is still on its temporary password"
+                                >
+                                  Temp password
+                                </Badge>
                               )}
-                              Reset password
-                            </Button>
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              onClick={() => handleDeactivate(profile)}
-                            >
-                              {profile.is_active ? "Deactivate" : "Activate"}
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="icon-sm"
-                              onClick={() => handleDelete(profile)}
-                              aria-label="Delete user"
-                              className="text-red-500 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/30"
-                            >
-                              <Trash2 className="h-4 w-4" />
-                            </Button>
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-                </>
-              )}
+                            </div>
+                          </TableCell>
+                          <TableCell className="text-gray-500 dark:text-gray-400">
+                            {new Date(profile.created_at).toLocaleDateString()}
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <div className="flex items-center justify-end gap-2">
+                              {profile.must_change_password ? (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => openTempPasswords([profile.id])}
+                                  title="Show the temporary password so you can pass it on"
+                                  className="border-amber-300 text-amber-700 hover:bg-amber-50 dark:border-amber-900/50 dark:text-amber-400 dark:hover:bg-amber-950/30"
+                                >
+                                  <Eye className="h-4 w-4 mr-1" />
+                                  Password
+                                </Button>
+                              ) : null}
+                              {profile.role === "admin" && canManageSuperAdmin && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => handleSuperAdminToggle(profile)}
+                                  disabled={superBusyId === profile.id}
+                                  title={
+                                    profile.is_super_admin
+                                      ? "Remove the right to refund fee payments and approve refund requests"
+                                      : "Grant the right to refund fee payments and approve refund requests"
+                                  }
+                                >
+                                  {superBusyId === profile.id ? (
+                                    <Loader2 className="h-4 w-4 mr-1 animate-spin" />
+                                  ) : (
+                                    <ShieldCheck className="h-4 w-4 mr-1" />
+                                  )}
+                                  {profile.is_super_admin ? "Revoke super admin" : "Super admin"}
+                                </Button>
+                              )}
+                              {(profile.role === "staff" || profile.role === "teacher") && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => {
+                                    setPermsTargetId(profile.id);
+                                    setPermsTargetName(profile.full_name);
+                                    setPermsDialogOpen(true);
+                                  }}
+                                >
+                                  <KeyRound className="h-4 w-4 mr-1" />
+                                  Permissions
+                                </Button>
+                              )}
+                              {(profile.role === "student" || profile.role === "parent") && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => openLinkDialog(profile)}
+                                  title="Link this account to a student record by admission number"
+                                >
+                                  <Link2 className="h-4 w-4 mr-1" />
+                                  {profile.role === "student" && profile.student_id
+                                    ? "Re-link"
+                                    : "Link record"}
+                                </Button>
+                              )}
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() => handleResetPassword(profile)}
+                                disabled={resettingId === profile.id}
+                                title="Email them a set-password link and show you a temporary password to hand over — works even when email is not going out"
+                              >
+                                {resettingId === profile.id ? (
+                                  <Loader2 className="h-4 w-4 mr-1 animate-spin" />
+                                ) : (
+                                  <RotateCcwKey className="h-4 w-4 mr-1" />
+                                )}
+                                Reset password
+                              </Button>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() => handleDeactivate(profile)}
+                              >
+                                {profile.is_active ? "Deactivate" : "Activate"}
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                onClick={() => handleDelete(profile)}
+                                aria-label="Delete user"
+                                className="text-red-500 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/30"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </Button>
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                  </>
+                )}
+              </SkeletonHandoff>
             </TabsContent>
           ))}
 
           {/* Registrations tab */}
           <TabsContent value="registrations">
-            <div className="flex flex-col sm:flex-row gap-4 mb-6">
-              <div className="relative flex-1">
-                <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400 dark:text-gray-500" />
-                <Input
-                  placeholder="Search by name or email..."
-                  value={regSearch}
-                  onChange={(e) => setRegSearch(e.target.value)}
-                  className="pl-10 h-10 border-gray-200 dark:border-border focus:border-navy-900 focus:ring-navy-900 dark:focus:border-gold-500 dark:focus:ring-gold-500/20"
-                />
-              </div>
-            </div>
+            <SearchInput
+              className="mb-6"
+              placeholder="Search people…"
+              hint="Search by name or email…"
+              value={regSearch}
+              onValueChange={setRegSearch}
+            />
 
             <Tabs value={regSubTab} onValueChange={setRegSubTab}>
               <TabsList variant="line" className="mb-4">
@@ -893,124 +1010,125 @@ export default function AdminUsersPage() {
 
               {["pending", "approved", "rejected", "all"].map((tab) => (
                 <TabsContent key={tab} value={tab}>
-                  {regLoading ? (
-                    <div className="flex justify-center py-12">
-                      <Loader2 className="h-6 w-6 animate-spin text-gray-400 dark:text-gray-500" />
-                    </div>
-                  ) : filteredRequests.length === 0 ? (
-                    <p className="text-center py-12 text-gray-500 dark:text-gray-400">
-                      No {tab === "all" ? "" : tab} registration requests found.
-                    </p>
-                  ) : (
-                    <>
-                    <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
-                      <TableFilterSummary
-                        ctl={requestTable}
-                        total={filteredRequests.length}
-                        shown={requestTable.rows.length}
-                        className="mb-0 mr-auto"
-            />
-                      <TableExportButton
-                        ctl={requestTable}
-                        filename="registration-requests"
-                        title="Registration Requests"
-                      />
-                    </div>
-                    <Table>
-                      <TableHeader>
-                        <TableRow>
-                          <SortFilterHead ctl={requestTable} col="full_name" />
-                          <SortFilterHead ctl={requestTable} col="email" />
-                          <SortFilterHead ctl={requestTable} col="phone" />
-                          <SortFilterHead ctl={requestTable} col="role" />
-                          <SortFilterHead ctl={requestTable} col="status" />
-                          <SortFilterHead ctl={requestTable} col="submitted" />
-                          <TableHead className="text-right">Actions</TableHead>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {requestTable.rows.length === 0 && (
+                  <SkeletonHandoff
+                    loading={regLoading}
+                    skeleton={<TableSkeleton columns={7} toolbar />}
+                  >
+                    {filteredRequests.length === 0 ? (
+                      <p className="text-center py-12 text-gray-500 dark:text-gray-400">
+                        No {tab === "all" ? "" : tab} registration requests found.
+                      </p>
+                    ) : (
+                      <>
+                      <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
+                        <TableFilterSummary
+                          ctl={requestTable}
+                          total={filteredRequests.length}
+                          shown={requestTable.rows.length}
+                          className="mb-0 mr-auto"
+              />
+                        <TableExportButton
+                          ctl={requestTable}
+                          filename="registration-requests"
+                          title="Registration Requests"
+                        />
+                      </div>
+                      <Table>
+                        <TableHeader>
                           <TableRow>
-                            <TableCell colSpan={7} className="py-10 text-center text-gray-500 dark:text-gray-400">
-                              No requests match the column filters.
-                            </TableCell>
+                            <SortFilterHead ctl={requestTable} col="full_name" />
+                            <SortFilterHead ctl={requestTable} col="email" />
+                            <SortFilterHead ctl={requestTable} col="phone" />
+                            <SortFilterHead ctl={requestTable} col="role" />
+                            <SortFilterHead ctl={requestTable} col="status" />
+                            <SortFilterHead ctl={requestTable} col="submitted" />
+                            <TableHead className="text-right">Actions</TableHead>
                           </TableRow>
-                        )}
-                        {requestTable.rows.map((req) => (
-                          <TableRow key={req.id}>
-                            <TableCell className="font-medium">
-                              {req.full_name}
-                            </TableCell>
-                            <TableCell className="text-gray-600 dark:text-gray-300">
-                              {req.email}
-                            </TableCell>
-                            <TableCell className="text-gray-500 dark:text-gray-400">
-                              {req.phone || "—"}
-                            </TableCell>
-                            <TableCell>
-                              <Badge variant="secondary" className={regRoleBadgeColors[req.role]}>
-                                {req.role}
-                              </Badge>
-                            </TableCell>
-                            <TableCell>
-                              <Badge variant="secondary" className={regStatusBadgeColors[req.status]}>
-                                {req.status}
-                              </Badge>
-                            </TableCell>
-                            <TableCell className="text-gray-500 dark:text-gray-400">
-                              {new Date(req.created_at).toLocaleDateString()}
-                            </TableCell>
-                            <TableCell className="text-right">
-                              {req.status === "pending" ? (
-                                <div className="flex items-center justify-end gap-2">
-                                  <Button
-                                    size="sm"
-                                    onClick={() => handleApprove(req.id, req.full_name)}
-                                    disabled={processingId === req.id}
-                                    className="bg-green-600 hover:bg-green-700 text-white"
-                                  >
-                                    {processingId === req.id ? (
-                                      <Loader2 className="h-4 w-4 animate-spin" />
-                                    ) : (
-                                      <>
-                                        <CheckCircle2 className="h-4 w-4 mr-1" />
-                                        Approve
-                                      </>
-                                    )}
-                                  </Button>
-                                  <Button
-                                    variant="outline"
-                                    size="sm"
-                                    onClick={() => openRejectDialog(req.id)}
-                                    disabled={processingId === req.id}
-                                    className="text-red-600 dark:text-red-400 border-red-200 hover:bg-red-50 dark:hover:bg-red-950/20"
-                                  >
-                                    <XCircle className="h-4 w-4 mr-1" />
-                                    Reject
-                                  </Button>
-                                </div>
-                              ) : (
-                                <span className="text-xs text-gray-400">
-                                  {req.reviewed_at
-                                    ? new Date(req.reviewed_at).toLocaleDateString()
-                                    : ""}
-                                  {req.status === "rejected" && req.rejection_reason && (
-                                    <span
-                                      className="block text-red-400 mt-0.5 max-w-48 truncate"
-                                      title={req.rejection_reason}
+                        </TableHeader>
+                        <TableBody>
+                          {requestTable.rows.length === 0 && (
+                            <TableRow>
+                              <TableCell colSpan={7} className="py-10 text-center text-gray-500 dark:text-gray-400">
+                                No requests match the column filters.
+                              </TableCell>
+                            </TableRow>
+                          )}
+                          {requestTable.rows.map((req) => (
+                            <TableRow key={req.id}>
+                              <TableCell className="font-medium">
+                                {req.full_name}
+                              </TableCell>
+                              <TableCell className="text-gray-600 dark:text-gray-300">
+                                {req.email}
+                              </TableCell>
+                              <TableCell className="text-gray-500 dark:text-gray-400">
+                                {req.phone || "—"}
+                              </TableCell>
+                              <TableCell>
+                                <Badge variant="secondary" className={regRoleBadgeColors[req.role]}>
+                                  {req.role}
+                                </Badge>
+                              </TableCell>
+                              <TableCell>
+                                <Badge variant="secondary" className={regStatusBadgeColors[req.status]}>
+                                  {req.status}
+                                </Badge>
+                              </TableCell>
+                              <TableCell className="text-gray-500 dark:text-gray-400">
+                                {new Date(req.created_at).toLocaleDateString()}
+                              </TableCell>
+                              <TableCell className="text-right">
+                                {req.status === "pending" ? (
+                                  <div className="flex items-center justify-end gap-2">
+                                    <Button
+                                      size="sm"
+                                      onClick={() => handleApprove(req.id, req.full_name)}
+                                      disabled={processingIds.has(req.id)}
+                                      className="bg-green-600 hover:bg-green-700 text-white"
                                     >
-                                      Reason: {req.rejection_reason}
-                                    </span>
-                                  )}
-                                </span>
-                              )}
-                            </TableCell>
-                          </TableRow>
-                        ))}
-                      </TableBody>
-                    </Table>
-                    </>
-                  )}
+                                      {processingIds.has(req.id) ? (
+                                        <Loader2 className="h-4 w-4 animate-spin" />
+                                      ) : (
+                                        <>
+                                          <CheckCircle2 className="h-4 w-4 mr-1" />
+                                          Approve
+                                        </>
+                                      )}
+                                    </Button>
+                                    <Button
+                                      variant="outline"
+                                      size="sm"
+                                      onClick={() => openRejectDialog(req.id)}
+                                      disabled={processingIds.has(req.id)}
+                                      className="text-red-600 dark:text-red-400 border-red-200 hover:bg-red-50 dark:hover:bg-red-950/20"
+                                    >
+                                      <XCircle className="h-4 w-4 mr-1" />
+                                      Reject
+                                    </Button>
+                                  </div>
+                                ) : (
+                                  <span className="text-xs text-gray-400">
+                                    {req.reviewed_at
+                                      ? new Date(req.reviewed_at).toLocaleDateString()
+                                      : ""}
+                                    {req.status === "rejected" && req.rejection_reason && (
+                                      <span
+                                        className="block text-red-400 mt-0.5 max-w-48 truncate"
+                                        title={req.rejection_reason}
+                                      >
+                                        Reason: {req.rejection_reason}
+                                      </span>
+                                    )}
+                                  </span>
+                                )}
+                              </TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                      </>
+                    )}
+                  </SkeletonHandoff>
                 </TabsContent>
               ))}
             </Tabs>
@@ -1061,6 +1179,12 @@ export default function AdminUsersPage() {
               </Button>
             </div>
 
+            {resetResult?.emailDelivered && (
+              <p className="text-xs text-green-700 dark:text-green-400">
+                A link to set a new password was also emailed to them. The
+                email does not contain this password.
+              </p>
+            )}
             {resetResult?.emailWarning && (
               <p className="text-xs text-amber-700 dark:text-amber-400">
                 {resetResult.emailWarning}
@@ -1102,7 +1226,7 @@ export default function AdminUsersPage() {
                   </div>
                   <div>
                     <DialogTitle>User Created Successfully</DialogTitle>
-                    <p className="text-sm text-gray-500 dark:text-gray-400 mt-0.5">Save the temporary password below</p>
+                    <p className="text-sm text-gray-500 dark:text-gray-400 mt-0.5">The email didn&apos;t go out — hand over this temporary password</p>
                   </div>
                 </div>
               </DialogHeader>
@@ -1210,16 +1334,22 @@ export default function AdminUsersPage() {
                 </div>
                 <div className="erp-form-group">
                   <Label htmlFor="password">
-                    Password (leave blank to auto-generate)
+                    Temporary password (optional)
                   </Label>
                   <Input
                     id="password"
                     type="text"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Auto-generated if empty"
+                    placeholder="Leave blank — they set their own from the email"
+                    minLength={MIN_PASSWORD_LENGTH}
                     className="h-10"
                   />
+                  <p className="text-xs text-gray-500 dark:text-gray-400">
+                    Either way they are emailed a link to set their own password.
+                    Fill this in only to hand a password over in person (at least{" "}
+                    {MIN_PASSWORD_LENGTH} characters); they must change it at first login.
+                  </p>
                 </div>
 
                 <DialogFooter>
@@ -1267,12 +1397,7 @@ export default function AdminUsersPage() {
               <Button variant="outline" onClick={() => setRejectDialogOpen(false)}>
                 Cancel
               </Button>
-              <Button
-                onClick={handleReject}
-                className="bg-red-600 hover:bg-red-700 text-white"
-              >
-                Reject Registration
-              </Button>
+              <HoldButton onConfirm={handleReject}>Reject Registration</HoldButton>
             </DialogFooter>
           </div>
         </DialogContent>
@@ -1407,8 +1532,13 @@ export default function AdminUsersPage() {
         editorName={permsTargetName}
       />
 
-      {/* Approve Success Dialog */}
-      <Dialog open={approveDialogOpen} onOpenChange={setApproveDialogOpen}>
+      {/* Approved, but the set-password email failed: the passwords to hand over */}
+      <Dialog
+        open={fallbackPasswords.length > 0}
+        onOpenChange={(open) => {
+          if (!open) setFallbackPasswords([]);
+        }}
+      >
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <div className="flex items-center gap-3">
@@ -1416,9 +1546,15 @@ export default function AdminUsersPage() {
                 <ShieldCheck className="h-5 w-5 text-green-600 dark:text-green-400" />
               </div>
               <div>
-                <DialogTitle>Registration Approved</DialogTitle>
+                <DialogTitle>
+                  {fallbackPasswords.length === 1
+                    ? "Registration Approved"
+                    : `${fallbackPasswords.length} Registrations Approved`}
+                </DialogTitle>
                 <p className="text-sm text-gray-500 dark:text-gray-400 mt-0.5">
-                  Account created for {approvedName}
+                  {fallbackPasswords.length === 1
+                    ? `Account created for ${fallbackPasswords[0].name}`
+                    : "Accounts created"}
                 </p>
               </div>
             </div>
@@ -1426,36 +1562,42 @@ export default function AdminUsersPage() {
 
           <div className="space-y-4">
             <p className="text-sm text-gray-600 dark:text-gray-300">
-              A welcome email with login credentials has been sent. The temporary password is also shown below for your reference:
+              The set-password email couldn&apos;t be sent. Share each temporary password with its owner directly — they are not shown again once this closes.
             </p>
-            <div className="flex items-center gap-2 rounded-xl bg-amber-50 dark:bg-amber-950/20 border border-amber-200/60 dark:border-amber-800/40 p-4">
-              <code className="flex-1 text-sm font-mono font-semibold text-navy-900 dark:text-white">
-                {approvePassword}
-              </code>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                onClick={() => {
-                  if (approvePassword) {
-                    navigator.clipboard.writeText(approvePassword);
-                    toast.success("Password copied");
-                  }
-                }}
-                aria-label="Copy password"
-                className="text-amber-700 dark:text-amber-400 hover:bg-amber-100"
+            {fallbackPasswords.map((f) => (
+              <div
+                key={f.id}
+                className="rounded-xl bg-amber-50 dark:bg-amber-950/20 border border-amber-200/60 dark:border-amber-800/40 p-3"
               >
-                <Copy className="h-4 w-4" />
-              </Button>
-            </div>
+                <p className="text-xs text-gray-600 dark:text-gray-300 mb-1">
+                  <span className="font-medium">{f.name}</span>
+                  {f.email ? ` · ${f.email}` : ""}
+                </p>
+                <div className="flex items-center gap-2">
+                  <code className="flex-1 text-sm font-mono font-semibold text-navy-900 dark:text-white break-all">
+                    {f.password}
+                  </code>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    onClick={() => {
+                      navigator.clipboard.writeText(f.password);
+                      toast.success(`Password for ${f.name} copied`);
+                    }}
+                    aria-label={`Copy password for ${f.name}`}
+                    className="text-amber-700 dark:text-amber-400 hover:bg-amber-100"
+                  >
+                    <Copy className="h-4 w-4" />
+                  </Button>
+                </div>
+              </div>
+            ))}
             <p className="text-xs text-gray-400 dark:text-gray-500">
-              The user will be asked to set their own password on first login.
+              Each user will be asked to set their own password on first login.
             </p>
             <DialogFooter>
               <Button
-                onClick={() => {
-                  setApproveDialogOpen(false);
-                  setApprovePassword(null);
-                }}
+                onClick={() => setFallbackPasswords([])}
                 className="bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900"
               >
                 Done

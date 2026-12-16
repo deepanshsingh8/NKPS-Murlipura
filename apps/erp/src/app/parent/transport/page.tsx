@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { createClient } from "@nkps/shared/lib/supabase/client";
+import { staffDisplayNames } from "@/lib/display-names";
 import {
   Card,
   CardContent,
@@ -9,7 +10,6 @@ import {
   CardTitle,
 } from "@nkps/shared/components/ui/card";
 import { Badge } from "@nkps/shared/components/ui/badge";
-import { Button } from "@nkps/shared/components/ui/button";
 import { Input } from "@nkps/shared/components/ui/input";
 import { Label } from "@nkps/shared/components/ui/label";
 import {
@@ -27,7 +27,7 @@ import {
   TableHeader,
   TableRow,
 } from "@nkps/shared/components/ui/table";
-import { Bus, MapPin, User, Navigation, Loader2, Users, Send } from "lucide-react";
+import { Bus, MapPin, User, Navigation, Users, Send } from "lucide-react";
 import { toast } from "sonner";
 import type {
   BusStop,
@@ -38,6 +38,10 @@ import type {
   TransportChangeStatus,
 } from "@nkps/shared/types";
 import { NativeSelect } from "@nkps/shared/components/ui/native-select";
+import { PageHandoff } from "@/components/portal/PageHandoff";
+import { TransportBodySkeleton, TransportSkeleton } from "@/components/portal/skeletons";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
 
 interface ChildOption {
   student_id: string;
@@ -236,7 +240,7 @@ export default function ParentTransportPage() {
     const { data: enrollment } = await supabase
       .from("student_enrollments")
       .select(
-        "id, has_transport, bus_stop_id, bus_id, transport_direction, transport_fee_override, academic_year_id, bus_stops(name), buses(bus_number, staff_members:driver_id(name))"
+        "id, has_transport, bus_stop_id, bus_id, transport_direction, transport_fee_override, academic_year_id, bus_stops(name), buses(bus_number, driver_id)"
       )
       .eq("student_id", studentId)
       .order("enrollment_date", { ascending: false })
@@ -254,8 +258,9 @@ export default function ParentTransportPage() {
       (enrollment.bus_stops as unknown as { name: string } | null)?.name ?? null;
     const busInfo = enrollment.buses as unknown as {
       bus_number: string;
-      staff_members: { name: string } | null;
+      driver_id: string | null;
     } | null;
+    const driverNames = await staffDisplayNames(supabase, [busInfo?.driver_id]);
     const direction =
       (enrollment.transport_direction as TransportDirection | null) ?? "both";
     const override = (enrollment.transport_fee_override as number | null) ?? null;
@@ -282,7 +287,9 @@ export default function ParentTransportPage() {
       has_transport: Boolean(enrollment.has_transport),
       stop_name: stopName,
       bus_number: busInfo?.bus_number ?? null,
-      driver_name: busInfo?.staff_members?.name ?? null,
+      driver_name: busInfo?.driver_id
+        ? driverNames.get(busInfo.driver_id) ?? null
+        : null,
       direction,
       fee_amount: feeAmount,
       fee_frequency: feeFrequency,
@@ -381,17 +388,11 @@ export default function ParentTransportPage() {
     }
   };
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-8 w-8 animate-spin text-navy-900 dark:text-white" />
-      </div>
-    );
-  }
+  if (loading) return <PageHandoff loading skeleton={<TransportSkeleton />} />;
 
   const selectedChildInfo = children.find((c) => c.student_id === selectedChild);
 
-  return (
+  const content = (
     <div className="space-y-8">
       <div className="flex items-start justify-between flex-wrap gap-4">
         <div>
@@ -432,12 +433,8 @@ export default function ParentTransportPage() {
         </p>
       )}
 
-      {loadingChild ? (
-        <div className="flex items-center justify-center h-32">
-          <Loader2 className="h-6 w-6 animate-spin text-navy-900 dark:text-white" />
-        </div>
-      ) : (
-        <>
+      <SkeletonHandoff loading={loadingChild} skeleton={<TransportBodySkeleton />}>
+        <div className="space-y-8">
           {/* Assignment */}
           {assigned?.has_transport ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
@@ -682,18 +679,15 @@ export default function ParentTransportPage() {
                   </div>
 
                   <div className="flex justify-end">
-                    <Button
+                    <ProgressButton
                       type="submit"
-                      disabled={submitting}
+                      pending={submitting}
+                      pendingLabel={file ? "Uploading…" : "Submitting…"}
                       className="bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900"
                     >
-                      {submitting ? (
-                        <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                      ) : (
-                        <Send className="h-4 w-4 mr-2" />
-                      )}
+                      <Send className="h-4 w-4 mr-2" />
                       Submit Request
-                    </Button>
+                    </ProgressButton>
                   </div>
                 </form>
               </CardContent>
@@ -748,8 +742,10 @@ export default function ParentTransportPage() {
               )}
             </CardContent>
           </Card>
-        </>
-      )}
+        </div>
+      </SkeletonHandoff>
     </div>
   );
+
+  return <PageHandoff skeleton={<TransportSkeleton />}>{content}</PageHandoff>;
 }

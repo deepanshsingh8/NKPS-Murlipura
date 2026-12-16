@@ -1,7 +1,15 @@
+import { YEAR_ROSTER_STATUSES } from "@/lib/class-roster";
 import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@nkps/shared/lib/supabase/server";
 import { computeGrade, resolveGradeScaleForClass } from "@/lib/grading";
+import { teacherTeachesClassSubject } from "@/lib/teacher-scope";
+import {
+  authorizeMarksCaller,
+  checkClassTakesSubject,
+  checkMarksUnlocked,
+  loadExamTarget,
+} from "@/lib/marks-entry";
 import * as XLSX from "xlsx";
+import { readUntrustedWorkbook } from "@nkps/shared/lib/xlsx-safe";
 
 interface ParsedRow {
   admission_no?: string;
@@ -33,33 +41,11 @@ function normalizeKey(key: string): string {
 // Fields: file, class_id, exam_type_id, subject_id, dry_run ("true" | "false")
 // Returns: { summary, rows }. Commits only when dry_run=false AND all rows are valid.
 export async function POST(request: NextRequest) {
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const caller = await authorizeMarksCaller("results");
+  if (!caller.ok) {
+    return NextResponse.json({ error: caller.error }, { status: caller.status });
   }
-
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("role")
-    .eq("id", user.id)
-    .single();
-  if (!profile) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-  if (profile.role !== "admin" && profile.role !== "teacher") {
-    const { data: perm } = await supabase
-      .from("editor_permissions")
-      .select("feature_key")
-      .eq("editor_id", user.id)
-      .eq("feature_key", "results")
-      .maybeSingle();
-    if (!perm) {
-      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-    }
-  }
+  const { admin } = caller;
 
   let form: FormData;
   try {
@@ -94,21 +80,41 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const { data: examType } = await supabase
-    .from("exam_types")
-    .select("max_marks")
-    .eq("id", examTypeId)
-    .maybeSingle();
-  if (!examType) {
-    return NextResponse.json({ error: "Exam type not found" }, { status: 404 });
+  if (
+    caller.teacherId &&
+    !(await teacherTeachesClassSubject(admin, caller.teacherId, classId, subjectId))
+  ) {
+    return NextResponse.json(
+      { error: "You don't teach this class/subject" },
+      { status: 403 }
+    );
   }
-  const maxMarks = examType.max_marks as number;
 
-  const { data: enrollments } = await supabase
+  const exam = await loadExamTarget(admin, classId, examTypeId);
+  if (!exam.ok) {
+    return NextResponse.json({ error: exam.error }, { status: exam.status });
+  }
+  const { maxMarks } = exam;
+  const wrongSubject = await checkClassTakesSubject(admin, classId, subjectId);
+  if (wrongSubject) {
+    return NextResponse.json(
+      { error: wrongSubject.error },
+      { status: wrongSubject.status }
+    );
+  }
+
+  const { data: enrollments, error: enrollErr } = await admin
     .from("student_enrollments")
     .select("student_id, roll_number, students(full_name, admission_no)")
     .eq("class_id", classId)
-    .eq("status", "active");
+    .in("status", YEAR_ROSTER_STATUSES);
+  if (enrollErr) {
+    console.error("[results.import] class list:", enrollErr);
+    return NextResponse.json(
+      { error: "Could not load the class list" },
+      { status: 500 }
+    );
+  }
 
   const byAdmission = new Map<string, { student_id: string; full_name: string }>();
   const byRoll = new Map<string, { student_id: string; full_name: string }>();
@@ -134,7 +140,7 @@ export async function POST(request: NextRequest) {
   const buf = await file.arrayBuffer();
   let workbook: XLSX.WorkBook;
   try {
-    workbook = XLSX.read(new Uint8Array(buf), { type: "array" });
+    workbook = readUntrustedWorkbook(buf);
   } catch (err) {
     console.error("XLSX parse error:", err);
     return NextResponse.json({ error: "Could not parse file" }, { status: 400 });
@@ -183,7 +189,7 @@ export async function POST(request: NextRequest) {
   });
 
   // Per-row validation.
-  const seenAdmissions = new Set<string>();
+  const seenStudents = new Set<string>();
   const results: RowResult[] = normalized.map((row, i) => {
     const admission = (row.admission_no ?? "").trim();
     const rollRaw = row.roll_number ?? "";
@@ -228,9 +234,14 @@ export async function POST(request: NextRequest) {
       };
     }
 
-    // Match by admission_no first, then fall back to roll_number.
-    let match = admission ? byAdmission.get(admission) : undefined;
-    if (!match && roll) match = byRoll.get(roll);
+    // Roll number is only used when the row has no admission number. Falling
+    // back to it after a mistyped admission number would quietly give the
+    // marks to whichever student holds that roll number.
+    const match = admission
+      ? byAdmission.get(admission)
+      : roll
+        ? byRoll.get(roll)
+        : undefined;
 
     if (!match) {
       return {
@@ -248,7 +259,7 @@ export async function POST(request: NextRequest) {
       };
     }
 
-    if (admission && seenAdmissions.has(admission)) {
+    if (seenStudents.has(match.student_id)) {
       return {
         index: i + 2,
         admission_no: admission,
@@ -256,10 +267,10 @@ export async function POST(request: NextRequest) {
         student_name: name,
         marks_obtained: marksNum,
         ok: false,
-        error: "Duplicate admission number in this upload",
+        error: "This student appears more than once in this upload",
       };
     }
-    if (admission) seenAdmissions.add(admission);
+    seenStudents.add(match.student_id);
 
     return {
       index: i + 2,
@@ -277,6 +288,20 @@ export async function POST(request: NextRequest) {
     (r) => r.ok && r.marks_obtained !== null && r.matched_student_id
   );
 
+  // Checked on the preview too, so a locked class is reported before commit.
+  if (appliedRows.length > 0) {
+    const locked = await checkMarksUnlocked(caller, {
+      classId,
+      examTypeId,
+      academicYearId: exam.academicYearId,
+      studentIds: appliedRows.map((r) => r.matched_student_id!),
+      subjectId,
+    });
+    if (locked) {
+      return NextResponse.json({ error: locked.error }, { status: locked.status });
+    }
+  }
+
   if (dryRun || errorCount > 0 || appliedRows.length === 0) {
     return NextResponse.json({
       summary: {
@@ -291,7 +316,7 @@ export async function POST(request: NextRequest) {
   }
 
   // Commit path — resolve grades and upsert.
-  const scale = await resolveGradeScaleForClass(supabase, classId);
+  const scale = await resolveGradeScaleForClass(admin, classId);
   const bands = scale?.bands ?? [];
 
   const records = appliedRows.map((r) => ({
@@ -302,10 +327,10 @@ export async function POST(request: NextRequest) {
     marks_obtained: r.marks_obtained!,
     max_marks: maxMarks,
     grade: computeGrade((r.marks_obtained! / maxMarks) * 100, bands),
-    entered_by: user.id,
+    entered_by: caller.userId,
   }));
 
-  const { error: upsertErr } = await supabase
+  const { error: upsertErr } = await admin
     .from("results")
     .upsert(records, { onConflict: "student_id,subject_id,exam_type_id" });
   if (upsertErr) {

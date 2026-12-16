@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { createClient } from "@nkps/shared/lib/supabase/client";
 import { Card, CardContent } from "@nkps/shared/components/ui/card";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import { Badge } from "@nkps/shared/components/ui/badge";
 import { CalendarDays } from "lucide-react";
 import type { CalendarEvent, CalendarEventType } from "@nkps/shared/types";
@@ -78,6 +79,39 @@ export function UpcomingEvents({
     fetchEvents();
   }, [limit, classIdsKey, includeSchoolWide]);
 
+  return (
+    <SkeletonHandoff
+      loading={loading}
+      skeleton={<EventRowsSkeleton count={Math.min(limit, 3)} />}
+    >
+      <EventRows events={events} />
+    </SkeletonHandoff>
+  );
+}
+
+function EventRowsSkeleton({ count }: { count: number }) {
+  return (
+    <div className="space-y-3">
+      {Array.from({ length: count }, (_, i) => (
+        <Card key={i} className="rounded-xl">
+          <CardContent className="py-3 px-4">
+            <div className="flex h-11 animate-pulse items-center gap-3">
+              <div className="h-10 w-12 shrink-0 rounded bg-gray-200 dark:bg-muted" />
+              <div className="h-10 w-px bg-gray-200 dark:bg-border" />
+              <div className="flex-1 space-y-2">
+                <div className="h-3.5 w-2/5 rounded bg-gray-200 dark:bg-muted" />
+                <div className="h-3 w-3/5 rounded bg-gray-200 dark:bg-muted" />
+              </div>
+              <div className="h-5 w-16 rounded-full bg-gray-200 dark:bg-muted" />
+            </div>
+          </CardContent>
+        </Card>
+      ))}
+    </div>
+  );
+}
+
+function EventRows({ events }: { events: CalendarEvent[] }) {
   const formatDate = (dateStr: string) => {
     const d = new Date(dateStr + "T00:00:00");
     return d.toLocaleDateString("en-IN", {
@@ -85,16 +119,6 @@ export function UpcomingEvents({
       month: "short",
     });
   };
-
-  if (loading) {
-    return (
-      <Card className="rounded-xl">
-        <CardContent className="flex items-center justify-center py-12">
-          <div className="h-6 w-6 animate-spin rounded-full border-2 border-navy-900 border-t-transparent dark:border-white dark:border-t-transparent" />
-        </CardContent>
-      </Card>
-    );
-  }
 
   if (events.length === 0) {
     return (

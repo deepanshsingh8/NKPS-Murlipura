@@ -20,15 +20,21 @@ import {
   TableHeader,
   TableRow,
 } from "@nkps/shared/components/ui/table";
-import { CreditCard, CheckCircle, AlertCircle, Loader2, Users, Wallet, Download } from "lucide-react";
+import { CreditCard, CheckCircle, AlertCircle, Users, Wallet } from "lucide-react";
 import { toast } from "sonner";
 import {
   computeDuesBreakdown,
   resolveBillingCutoff,
   resolveEffectiveFeeLines,
   resolveStudentType,
+  formatFeeMonth,
+  isDiscountPayment,
+  paymentDisplayAmount,
+  sessionMonths,
 } from "@/lib/fees";
+import { loadTransportPeriods } from "@/lib/transport-history";
 import type { StopFeeLookup } from "@/lib/fees";
+import { ReceiptDownloadButton } from "@/components/ReceiptDownloadButton";
 import type {
   FeeStructure,
   FeePayment,
@@ -37,6 +43,9 @@ import type {
   EffectiveFeeLine,
 } from "@nkps/shared/types";
 import { NativeSelect } from "@nkps/shared/components/ui/native-select";
+import { PageHandoff } from "@/components/portal/PageHandoff";
+import { FeesBodySkeleton, FeesSkeleton } from "@/components/portal/skeletons";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 
 interface ChildOption {
   student_id: string;
@@ -49,6 +58,7 @@ interface ChildOption {
 // child selector and every fee figure below it — so it is read once per parent
 // and shared, rather than once for the label and again for the fees.
 interface WardEnrollment {
+  id: string;
   student_id: string;
   class_id: string | null;
   stream_id: string | null;
@@ -150,7 +160,7 @@ export default function ParentFeesPage() {
         const { data: enrollmentRows } = await supabase
           .from("student_enrollments")
           .select(
-            "student_id, class_id, stream_id, academic_year_id, has_transport, bus_stop_id, transport_direction, transport_fee_override, status, exit_date, status_changed_at, classes(name, section)"
+            "id, student_id, class_id, stream_id, academic_year_id, has_transport, bus_stop_id, transport_direction, transport_fee_override, status, exit_date, status_changed_at, classes(name, section)"
           )
           .in("student_id", studentIds)
           .order("enrollment_date", { ascending: false });
@@ -297,6 +307,15 @@ export default function ParentFeesPage() {
           frequency: row.frequency,
           is_active: row.is_active,
         }));
+        // The transport history (migration 140): each month's bus fee at the
+        // stop actually used, and the months ridden after leaving the bus —
+        // the same figures the school office sees.
+        const enrollmentId = enrollment?.id ?? null;
+        const periods = enrollmentId
+          ? (await loadTransportPeriods(supabase, { enrollmentIds: [enrollmentId] })).get(
+              enrollmentId
+            ) ?? []
+          : [];
         lines = resolveEffectiveFeeLines({
           structures: (structuresData as FeeStructure[]) ?? [],
           studentStreamId: streamId,
@@ -306,6 +325,12 @@ export default function ParentFeesPage() {
           direction,
           feeOverride,
           stopFees,
+          transportPeriods: periods,
+          sessionMonthList:
+            year?.start_date && year?.end_date
+              ? sessionMonths(year.start_date, year.end_date)
+              : [],
+          admissionDate: (studentRow?.admission_date as string | null) ?? null,
         });
       }
       setFeeLines(lines);
@@ -340,13 +365,7 @@ export default function ParentFeesPage() {
     fetchFees();
   }, [selectedChild, enrollments]);
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-8 w-8 animate-spin text-navy-900 dark:text-white" />
-      </div>
-    );
-  }
+  if (loading) return <PageHandoff loading skeleton={<FeesSkeleton />} />;
 
   // Compute summary — annualize each line so quarterly/monthly fees are
   // counted correctly for the whole academic year.
@@ -404,7 +423,7 @@ export default function ParentFeesPage() {
 
   const selectedChildInfo = children.find((c) => c.student_id === selectedChild);
 
-  return (
+  const content = (
     <div className="space-y-8">
       <div className="flex items-start justify-between flex-wrap gap-4">
         <div>
@@ -442,12 +461,8 @@ export default function ParentFeesPage() {
         </p>
       )}
 
-      {loadingFees ? (
-        <div className="flex items-center justify-center h-32">
-          <Loader2 className="h-6 w-6 animate-spin text-navy-900 dark:text-white" />
-        </div>
-      ) : (
-        <>
+      <SkeletonHandoff loading={loadingFees} skeleton={<FeesBodySkeleton />}>
+        <div className="space-y-8">
           {feeLoadError && (
             <div className="flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-800/40 dark:bg-amber-950/30 dark:text-amber-200">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -610,6 +625,7 @@ export default function ParentFeesPage() {
                     <TableRow>
                       <TableHead>Date</TableHead>
                       <TableHead>Type</TableHead>
+                      <TableHead>Month</TableHead>
                       <TableHead>Amount</TableHead>
                       <TableHead>Receipt</TableHead>
                       <TableHead className="text-right">Download</TableHead>
@@ -624,25 +640,25 @@ export default function ParentFeesPage() {
                             ? `Transport — ${p.bus_stop.name}`
                             : p.fee_structure?.fee_type ?? "--"}
                         </TableCell>
-                        <TableCell>{formatCurrency(p.amount_paid)}</TableCell>
+                        <TableCell className="whitespace-nowrap">
+                          {formatFeeMonth(p.month) ?? "--"}
+                        </TableCell>
+                        <TableCell>
+                          {formatCurrency(paymentDisplayAmount(p))}
+                          {isDiscountPayment(p) && (
+                            <span className="block text-[11px] text-gray-500 dark:text-gray-400">
+                              discount
+                            </span>
+                          )}
+                        </TableCell>
                         <TableCell className="font-mono text-xs">
                           {p.receipt_number ?? "--"}
                         </TableCell>
                         <TableCell className="text-right">
-                          <Button
-                            variant="ghost"
-                            size="icon-sm"
-                            onClick={() =>
-                              window.open(
-                                `/api/fees/receipt?payment_id=${p.id}`,
-                                "_blank",
-                                "noopener"
-                              )
-                            }
-                            title="Download fee receipt"
-                          >
-                            <Download className="h-4 w-4" />
-                          </Button>
+                          <ReceiptDownloadButton
+                            paymentId={p.id}
+                            receiptNumber={p.receipt_number ?? null}
+                          />
                         </TableCell>
                       </TableRow>
                     ))}
@@ -651,8 +667,10 @@ export default function ParentFeesPage() {
               )}
             </CardContent>
           </Card>
-        </>
-      )}
+        </div>
+      </SkeletonHandoff>
     </div>
   );
+
+  return <PageHandoff skeleton={<FeesSkeleton />}>{content}</PageHandoff>;
 }

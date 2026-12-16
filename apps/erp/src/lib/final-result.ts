@@ -6,6 +6,8 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { computeGrade, resolveGradeScaleForClass } from "@/lib/grading";
 import type { GradeBand, GradeScale } from "@/lib/grading";
+import { fetchAllRows } from "@nkps/shared/lib/fetch-all-rows";
+import { YEAR_ROSTER_STATUSES } from "@/lib/class-roster";
 import { applySupplementarySubstitution } from "@/lib/supplementary";
 import type { SupplementaryAttemptForSubstitution } from "@/lib/supplementary";
 import type {
@@ -195,39 +197,37 @@ export function computeFromFixtures(fx: ComputeFixtures): FinalResult {
     ? results.map((r) => ({ ...r, marks_obtained: round(r.marks_obtained) }))
     : results;
 
-  // Best-of filter: keep top-N by per-exam overall pct. Ties → sort_order, then name.
-  const kept = new Map<string, ExamConfigRow>();
-  for (const ec of exam_configs) kept.set(ec.exam_type_id, ec);
-  const subjectIdSet = new Set(subjects.map((s) => s.subject_id));
-  const applyBestOf = (kind: ExamKind, bestOf: number | null) => {
-    if (!bestOf || bestOf <= 0) return;
-    const ofKind = exam_configs.filter((e) => e.kind === kind);
-    if (ofKind.length <= bestOf) return;
-    const scored = ofKind.map((ec) => {
-      const rel = effResults.filter(
-        (r) => r.exam_type_id === ec.exam_type_id && subjectIdSet.has(r.subject_id)
-      );
-      const avg =
-        rel.length > 0
-          ? rel.reduce(
-              (a, r) => a + (r.max_marks > 0 ? (r.marks_obtained / r.max_marks) * 100 : 0),
-              0
-            ) / rel.length
-          : 0;
-      return { ec, avg };
-    });
-    scored.sort((a, b) =>
-      b.avg !== a.avg
-        ? b.avg - a.avg
-        : a.ec.sort_order !== b.ec.sort_order
-          ? a.ec.sort_order - b.ec.sort_order
-          : a.ec.exam_name.localeCompare(b.ec.exam_name)
-    );
-    const keepIds = new Set(scored.slice(0, bestOf).map((s) => s.ec.exam_type_id));
-    for (const ec of ofKind) if (!keepIds.has(ec.exam_type_id)) kept.delete(ec.exam_type_id);
+  // Best-of: for each subject, keep that subject's best N tests. Ranking all
+  // subjects' tests together would let a student's strongest subject use up
+  // every slot and leave the others with none. Ties → sort_order, then name.
+  const bestOfByKind: Partial<Record<ExamKind, number | null>> = {
+    class_test: master.class_test_best_of,
+    practical: master.practical_best_of,
   };
-  applyBestOf("class_test", master.class_test_best_of);
-  applyBestOf("practical", master.practical_best_of);
+  const droppedByBestOf = (subjectId: string): Set<string> => {
+    const dropped = new Set<string>();
+    for (const [kind, bestOf] of Object.entries(bestOfByKind)) {
+      if (!bestOf || bestOf <= 0) continue;
+      const scored = exam_configs
+        .filter((ec) => ec.kind === kind && (ec.weightage ?? 0) > 0)
+        .flatMap((ec) => {
+          const r = effResults.find(
+            (x) => x.exam_type_id === ec.exam_type_id && x.subject_id === subjectId
+          );
+          return r
+            ? [{ ec, pct: r.max_marks > 0 ? r.marks_obtained / r.max_marks : 0 }]
+            : [];
+        })
+        .sort(
+          (a, b) =>
+            b.pct - a.pct ||
+            a.ec.sort_order - b.ec.sort_order ||
+            a.ec.exam_name.localeCompare(b.ec.exam_name)
+        );
+      for (const { ec } of scored.slice(bestOf)) dropped.add(ec.exam_type_id);
+    }
+    return dropped;
+  };
   const bestOfApplied =
     (master.class_test_best_of ?? 0) > 0 || (master.practical_best_of ?? 0) > 0;
 
@@ -237,7 +237,9 @@ export function computeFromFixtures(fx: ComputeFixtures): FinalResult {
     .sort((a, b) => a.sort_order - b.sort_order)
     .map((rms) => {
       const contributions: FinalSubjectExamContribution[] = [];
-      for (const ec of kept.values()) {
+      const dropped = droppedByBestOf(rms.subject_id);
+      for (const ec of exam_configs) {
+        if (dropped.has(ec.exam_type_id)) continue;
         const row = effResults.find(
           (r) => r.exam_type_id === ec.exam_type_id && r.subject_id === rms.subject_id
         );
@@ -503,7 +505,7 @@ export interface ClassResultContext {
   /** Students whose per-student feeds this context actually carries. */
   students: Set<string>;
   /**
-   * Most-recent active-enrollment class per student. A student missing from
+   * Most-recent enrollment class per student. A student missing from
    * this map has no active enrollment for the year and computes to null,
    * exactly as the per-student path always did.
    */
@@ -526,6 +528,16 @@ export interface ClassResultContext {
 // callers safe without ever chunking in practice.
 const STUDENT_CHUNK = 150;
 
+/**
+ * A failed read must stop the calculation. Carrying on with the rows that did
+ * arrive gives a student a lower total, or no result, that looks genuine.
+ */
+function throwIfFailed(what: string, error: string | null | undefined) {
+  if (error) {
+    throw new Error(`Could not read ${what} for the final result: ${error}`);
+  }
+}
+
 function chunk<T>(items: readonly T[], size: number): T[][] {
   if (items.length <= size) return items.length > 0 ? [[...items]] : [];
   const out: T[][] = [];
@@ -534,9 +546,9 @@ function chunk<T>(items: readonly T[], size: number): T[][] {
 }
 
 /**
- * Resolve each student's active-enrollment class for a year.
+ * Resolve each student's enrollment class for a year.
  *
- * Multi-active-enrollment safety: a student who transferred mid-year may have
+ * Multi-enrollment safety: a student who transferred mid-year may have
  * two `status='active'` rows for the same year. We pick the most recent
  * (created_at desc) and surface a console warning so the admin knows which
  * enrollment the compute used. We deliberately don't throw here —
@@ -558,21 +570,9 @@ async function resolveEnrollmentClasses(
       .select("student_id, class_id, created_at")
       .in("student_id", batch)
       .eq("academic_year_id", academicYearId)
-      .eq("status", "active")
+      .in("status", YEAR_ROSTER_STATUSES)
       .order("created_at", { ascending: false });
-    // `created_at` only exists as of migration 086. Before it this query
-    // failed with PostgREST 42703 and the discarded error made this function
-    // return null for every student — silently emptying year-final compute.
-    // Log it.
-    if (error) {
-      console.error(
-        `[computeFinalResult] enrollment lookup failed for ${
-          batch.length === 1 ? `student ${batch[0]}` : `${batch.length} students`
-        }:`,
-        error
-      );
-      continue;
-    }
+    throwIfFailed("enrolments", error?.message);
     // Rows arrive newest-first, so the first row seen for a student wins.
     for (const row of data ?? []) {
       const sid = row.student_id as string;
@@ -632,12 +632,13 @@ export async function loadClassContext(
     pass_threshold_lookup: null,
   };
 
-  const { data: masterRow } = await supabase
+  const { data: masterRow, error: masterErr } = await supabase
     .from("result_masters")
     .select("*")
     .eq("class_id", classId)
     .eq("academic_year_id", academicYearId)
     .maybeSingle();
+  throwIfFailed("result rules", masterErr?.message);
   // No master → legacy fallback; every student computes to null.
   if (!masterRow) return base;
   const master = coerceMaster(masterRow);
@@ -659,6 +660,8 @@ export async function loadClassContext(
       ? loadScaleById(supabase, master.grade_scale_id)
       : resolveGradeScaleForClass(supabase, classId, "scholastic"),
   ]);
+  throwIfFailed("result subjects", subjectsRes.error?.message);
+  throwIfFailed("exam weightages", configsRes.error?.message);
   base.scale = scale;
 
   const subjects: RMSubjectRow[] = (subjectsRes.data ?? []).map((row) => {
@@ -713,20 +716,23 @@ export async function loadClassContext(
       }
     }
     for (const batch of chunk(studentIds, STUDENT_CHUNK)) {
-      let resQuery = supabase
-        .from("results")
-        .select("student_id, exam_type_id, subject_id, marks_obtained, max_marks")
-        .in("student_id", batch)
-        .in("exam_type_id", examTypeIds)
-        .in("subject_id", subjectIds);
-      if (!includeUnpublished) {
-        // Privacy gate: students/parents only see published rows. The live-
-        // compute path returns whatever is published right now — teachers'
-        // unsaved or unpublished entries stay hidden.
-        resQuery = resQuery.eq("is_published", true);
-      }
-      const { data: resRows } = await resQuery;
-      for (const r of resRows ?? []) {
+      const { data: resRows, error: resErr } = await fetchAllRows((from, to) => {
+        let resQuery = supabase
+          .from("results")
+          .select("student_id, exam_type_id, subject_id, marks_obtained, max_marks")
+          .in("student_id", batch)
+          .in("exam_type_id", examTypeIds)
+          .in("subject_id", subjectIds);
+        if (!includeUnpublished) {
+          // Privacy gate: students/parents only see published rows. The live-
+          // compute path returns whatever is published right now — teachers'
+          // unsaved or unpublished entries stay hidden.
+          resQuery = resQuery.eq("is_published", true);
+        }
+        return resQuery.order("id").range(from, to);
+      });
+      throwIfFailed("marks", resErr);
+      for (const r of resRows) {
         const sid = r.student_id as string;
         const override = maxOverrideByExam.get(r.exam_type_id as string);
         const originalMax = Number(r.max_marks);
@@ -768,12 +774,13 @@ export async function loadClassContext(
   // unchanged — it just sees more rows. Only published, non-null-marks
   // class tests count.
   if (subjectIds.length > 0) {
-    const { data: ctRows } = await supabase
+    const { data: ctRows, error: ctErr } = await supabase
       .from("class_tests")
       .select("id, subject_id, name, max_marks, weightage, test_date")
       .eq("class_id", classId)
       .in("subject_id", subjectIds)
       .eq("is_published", true);
+    throwIfFailed("class tests", ctErr?.message);
     const tests = (ctRows ?? []) as ClassTestRow[];
 
     if (tests.length > 0) {
@@ -785,12 +792,18 @@ export async function loadClassContext(
       >();
       if (studentIds.length > 0) {
         for (const batch of chunk(studentIds, STUDENT_CHUNK)) {
-          const { data: ctResRows } = await supabase
-            .from("class_test_results")
-            .select("student_id, class_test_id, marks_obtained, max_marks")
-            .in("student_id", batch)
-            .in("class_test_id", testIds);
-          for (const r of ctResRows ?? []) {
+          const { data: ctResRows, error: ctResErr } = await fetchAllRows(
+            (from, to) =>
+              supabase
+                .from("class_test_results")
+                .select("student_id, class_test_id, marks_obtained, max_marks")
+                .in("student_id", batch)
+                .in("class_test_id", testIds)
+                .order("id")
+                .range(from, to)
+          );
+          throwIfFailed("class test marks", ctResErr);
+          for (const r of ctResRows) {
             const m = r.marks_obtained;
             if (m === null || m === undefined) continue;
             const sid = r.student_id as string;
@@ -863,12 +876,13 @@ export async function loadClassContext(
         : raw;
     };
     for (const batch of chunk(studentIds, STUDENT_CHUNK)) {
-      const { data: suppRows } = await supabase
+      const { data: suppRows, error: suppErr } = await supabase
         .from("supplementary_attempts")
-        .select("student_id, parent_exam_type_id, subject_id, marks_obtained, passed")
+        .select("student_id, parent_exam_type_id, subject_id, marks_obtained, max_marks, passed")
         .in("student_id", batch)
         .in("parent_exam_type_id", examTypeIds)
         .in("subject_id", subjectIds);
+      throwIfFailed("retest marks", suppErr?.message);
       for (const a of suppRows ?? []) {
         const sid = a.student_id as string;
         const attempt: SupplementaryAttemptForSubstitution = {
@@ -877,6 +891,7 @@ export async function loadClassContext(
           subject_id: a.subject_id as string,
           passed: Boolean(a.passed),
           marks_obtained: Number(a.marks_obtained),
+          max_marks: Number(a.max_marks),
         };
         const list = base.supplementary_by_student.get(sid);
         if (list) list.push(attempt);
@@ -1058,7 +1073,7 @@ export async function computeCohortFinalResults(
 }
 
 /**
- * Compute ranks for every active student in a (class, academic_year) cohort.
+ * Compute ranks for every student on a (class, academic_year) cohort.
  *
  * Buckets students by `overall.main_total_pct` descending. Ties share a rank
  * and the next rank skips by the tie-group size (1, 2, 2, 4 pattern).
@@ -1084,12 +1099,13 @@ export async function computeRanksForClass(
   const { class_id, academic_year_id } = params;
   const includeUnpublished = params.includeUnpublished ?? true;
 
-  const { data: enrollments } = await supabase
+  const { data: enrollments, error } = await supabase
     .from("student_enrollments")
     .select("student_id")
     .eq("class_id", class_id)
     .eq("academic_year_id", academic_year_id)
-    .eq("status", "active");
+    .in("status", YEAR_ROSTER_STATUSES);
+  throwIfFailed("class list", error?.message);
 
   const studentIds = (enrollments ?? []).map((e) => e.student_id as string);
   if (studentIds.length === 0) return new Map();

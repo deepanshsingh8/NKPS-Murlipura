@@ -2,10 +2,11 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { createClient } from "@nkps/shared/lib/supabase/client";
+import { teacherDisplayNames } from "@/lib/display-names";
 import { buildElectiveFilter } from "@nkps/shared/lib/elective-timetable";
 import { Card, CardContent, CardHeader, CardTitle } from "@nkps/shared/components/ui/card";
 import { Badge } from "@nkps/shared/components/ui/badge";
-import { Loader2, Clock, Sun } from "lucide-react";
+import { Clock, Sun } from "lucide-react";
 import { categoricalChip } from "@nkps/shared/lib/palette";
 import {
   dayOfWeekFromDate,
@@ -14,6 +15,8 @@ import {
   timeStringToMinutes,
   cn,
 } from "@nkps/shared/lib/utils";
+import { PageHandoff } from "@/components/portal/PageHandoff";
+import { TimetableSkeleton } from "@/components/portal/skeletons";
 
 interface TimetableEntry {
   id: string;
@@ -104,12 +107,22 @@ export default function StudentTimetablePage() {
       const { data } = await supabase
         .from("timetable_periods")
         .select(
-          "id, day_of_week, period_number, start_time, end_time, room, group_no, group_label, subject_id, subject:subjects(name), teacher:teachers(full_name)"
+          "id, day_of_week, period_number, start_time, end_time, room, group_no, group_label, subject_id, teacher_id, subject:subjects(name)"
         )
         .eq("class_id", enrollment.class_id)
         .order("period_number", { ascending: true });
 
-      const rows = (data ?? []) as unknown as TimetableEntry[];
+      const raw = (data ?? []) as unknown as (Omit<TimetableEntry, "teacher"> & {
+        teacher_id: string | null;
+      })[];
+      const teacherNames = await teacherDisplayNames(
+        supabase,
+        raw.map((r) => r.teacher_id)
+      );
+      const rows: TimetableEntry[] = raw.map(({ teacher_id, ...r }) => {
+        const name = teacher_id ? teacherNames.get(teacher_id) : undefined;
+        return { ...r, teacher: name ? { full_name: name } : null };
+      });
 
       // An XI period 5 runs IP and P.Ed as parallel groups; this student takes
       // one of them. Filter here rather than at render time so everything
@@ -177,15 +190,9 @@ export default function StudentTimetablePage() {
       .filter((e) => e.day_of_week === day && e.period_number === period)
       .sort((a, b) => (a.group_no ?? 0) - (b.group_no ?? 0));
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-8 w-8 animate-spin text-navy-900 dark:text-white" />
-      </div>
-    );
-  }
+  if (loading) return <PageHandoff loading skeleton={<TimetableSkeleton />} />;
 
-  return (
+  const content = (
     <div className="space-y-6">
       <div>
         <h1 className="font-heading text-2xl font-bold text-navy-900 dark:text-white">
@@ -375,4 +382,6 @@ export default function StudentTimetablePage() {
       </Card>
     </div>
   );
+
+  return <PageHandoff skeleton={<TimetableSkeleton />}>{content}</PageHandoff>;
 }

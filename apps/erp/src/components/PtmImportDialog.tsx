@@ -21,9 +21,9 @@ import {
   TableHeader,
   TableRow,
 } from "@nkps/shared/components/ui/table";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
 import {
   Upload,
-  Loader2,
   CheckCircle2,
   AlertTriangle,
 } from "lucide-react";
@@ -174,18 +174,17 @@ export function PtmImportDialog({
                   {(file.size / 1024).toFixed(1)} KB
                 </p>
               </div>
-              <Button
+              <ProgressButton
+                pending={previewing}
+                pendingLabel="Checking…"
                 type="button"
                 size="sm"
                 onClick={() => runImport(true)}
                 disabled={previewing || committing}
                 className="bg-navy-900 text-white hover:bg-navy-900/90"
               >
-                {previewing ? (
-                  <Loader2 className="h-4 w-4 animate-spin mr-2" />
-                ) : null}
                 Preview
-              </Button>
+              </ProgressButton>
             </div>
           )}
 
@@ -298,19 +297,17 @@ export function PtmImportDialog({
           <DialogClose render={<Button type="button" variant="outline" />}>
             Close
           </DialogClose>
-          <Button
+          <ProgressButton
+            pending={committing}
+            pendingLabel="Importing…"
             type="button"
             onClick={() => runImport(false)}
             disabled={!canCommit || committing}
             className="bg-navy-900 text-white hover:bg-navy-900/90"
           >
-            {committing ? (
-              <Loader2 className="h-4 w-4 animate-spin mr-2" />
-            ) : (
-              <Upload className="h-4 w-4 mr-2" />
-            )}
+            <Upload className="h-4 w-4 mr-2" />
             Apply import
-          </Button>
+          </ProgressButton>
         </DialogFooter>
       </DialogContent>
     </Dialog>

@@ -5,10 +5,15 @@ import {
   unpublishMarksheetSchema,
 } from "@nkps/shared/lib/validations";
 import { buildMarksheetSnapshot } from "@/lib/marksheet-snapshot";
+import { loadExamTarget } from "@/lib/marks-entry";
+import { YEAR_ROSTER_STATUSES } from "@/lib/class-roster";
+
+// One snapshot per student, each several reads and a write.
+export const maxDuration = 120;
 
 // POST /api/results/finalize-marksheet
 // Body: { class_id, exam_type_id, student_ids?: [] }
-//   - no student_ids → finalize every active enrollment in the class
+//   - no student_ids → finalize every student on the class roster
 //   - with student_ids → finalize only those
 // Iterates students, builds a snapshot, and inserts a new
 // marksheet_publications row with version = max(prior) + 1. Any existing
@@ -36,26 +41,32 @@ export async function POST(request: Request) {
     unpublish_reason_on_refinalize,
   } = parsed.data;
 
+  // Refuses an exam from another session than the class's.
+  const target = await loadExamTarget(admin, class_id, exam_type_id);
+  if (!target.ok) {
+    return NextResponse.json({ error: target.error }, { status: target.status });
+  }
+
   // Resolve the student list. student_ids override is filtered against the
-  // class's active enrollment so we never finalize for someone unrelated.
+  // class roster so we never finalize for someone unrelated.
   const { data: enrollments, error: enrErr } = await admin
     .from("student_enrollments")
     .select("student_id")
     .eq("class_id", class_id)
-    .eq("status", "active");
+    .in("status", YEAR_ROSTER_STATUSES);
   if (enrErr) {
     console.error("[finalize-marksheet.POST] enrollments fetch:", enrErr);
     return NextResponse.json({ error: "Failed to load enrollments" }, { status: 500 });
   }
-  const activeSet = new Set((enrollments ?? []).map((e) => e.student_id as string));
+  const rosterSet = new Set((enrollments ?? []).map((e) => e.student_id as string));
   const targetStudents =
     student_ids && student_ids.length > 0
-      ? student_ids.filter((id) => activeSet.has(id))
-      : Array.from(activeSet);
+      ? student_ids.filter((id) => rosterSet.has(id))
+      : Array.from(rosterSet);
 
   if (targetStudents.length === 0) {
     return NextResponse.json(
-      { error: "No active students in scope" },
+      { error: "No students in this class to finalize" },
       { status: 400 }
     );
   }
@@ -64,13 +75,20 @@ export async function POST(request: Request) {
   // marksheet row? If yes, force the caller to supply a reason — silently
   // unpublishing finalized marksheets with the hardcoded "re-finalized"
   // string buries the audit trail of *why* the data was changed.
-  const { data: priorActive } = await admin
+  const { data: priorActive, error: priorErr } = await admin
     .from("marksheet_publications")
     .select("student_id")
     .eq("class_id", class_id)
     .eq("exam_type_id", exam_type_id)
     .in("student_id", targetStudents)
     .is("unpublished_at", null);
+  if (priorErr) {
+    console.error("[finalize-marksheet.POST] prior marksheets:", priorErr);
+    return NextResponse.json(
+      { error: "Could not check existing marksheets. Nothing was finalized." },
+      { status: 500 }
+    );
+  }
   const hasPriorActive = (priorActive?.length ?? 0) > 0;
   if (hasPriorActive && !unpublish_reason_on_refinalize) {
     return NextResponse.json(
@@ -138,13 +156,15 @@ export async function POST(request: Request) {
     }
   }
 
-  await admin.from("publish_events").insert({
+  const { error: auditErr } = await admin.from("publish_events").insert({
     event_type: refinalized > 0 ? "re_finalize_marksheet" : "finalize_marksheet",
     class_id,
     exam_type_id,
     actor_id: user.id,
     note: `Finalized ${finalized} (${refinalized} re-finalized, ${skipped} skipped, ${errors.length} errors)`,
   });
+  // Already done at this point; only the history entry is missing.
+  if (auditErr) console.error("[finalize-marksheet] publish_events:", auditErr);
 
   return NextResponse.json({
     success: true,
@@ -198,13 +218,15 @@ export async function DELETE(request: Request) {
   }
   const affected = data?.length ?? 0;
 
-  await admin.from("publish_events").insert({
+  const { error: auditErr } = await admin.from("publish_events").insert({
     event_type: "unpublish_marksheet",
     class_id,
     exam_type_id,
     actor_id: user.id,
     note: `Unpublished ${affected} marksheets · reason: ${unpublish_reason}`,
   });
+  // Already done at this point; only the history entry is missing.
+  if (auditErr) console.error("[finalize-marksheet] publish_events:", auditErr);
 
   return NextResponse.json({ success: true, affected });
 }
@@ -233,7 +255,7 @@ export async function GET(request: Request) {
     .from("student_enrollments")
     .select("student_id, roll_number, students(full_name, admission_no)")
     .eq("class_id", classId)
-    .eq("status", "active")
+    .in("status", YEAR_ROSTER_STATUSES)
     .order("roll_number", { ascending: true });
 
   const rows = (enrollments ?? []).map((e) => {

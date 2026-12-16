@@ -18,7 +18,12 @@ import {
 import { Input } from "@nkps/shared/components/ui/input";
 import { Button } from "@nkps/shared/components/ui/button";
 import { Badge } from "@nkps/shared/components/ui/badge";
+import { confirmAction } from "@nkps/shared/components/ui/confirm-action";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
+import { Switch } from "@nkps/shared/components/ui/switch";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import { toast } from "sonner";
+import { saveResponse } from "@nkps/shared/lib/table-export";
 import {
   Loader2,
   Save,
@@ -28,9 +33,11 @@ import {
   FileText,
   Star,
 } from "lucide-react";
-import { formatClassName } from "@nkps/shared/lib/utils";
 import { useIsAdmin } from "@nkps/shared/hooks/useIsAdmin";
+import { useExamScope } from "@/components/exams/ExamScope";
 import type { Class, ExamType } from "@nkps/shared/types";
+import { Bone, FieldBones } from "@/components/exams/Bones";
+import { ClassSelect } from "@/components/ClassSelect";
 
 interface PtmFormat {
   id: string;
@@ -81,7 +88,7 @@ export default function AdminPtmFormatPage() {
 
   const [classes, setClasses] = useState<Class[]>([]);
   const [examTypes, setExamTypes] = useState<ExamType[]>([]);
-  const [genClassId, setGenClassId] = useState("");
+  const { classId: genClassId, setClassId: setGenClassId } = useExamScope();
   const [genExamId, setGenExamId] = useState<string>("__none__");
   const [genTemplateId, setGenTemplateId] = useState<string>("__default__");
 
@@ -197,7 +204,11 @@ export default function AdminPtmFormatPage() {
 
   async function handleDelete() {
     if (!draft || draft.id === "__new__") return;
-    if (!confirm(`Delete template "${draft.name}"?`)) return;
+    const confirmed = await confirmAction({
+      title: `Delete template "${draft.name}"?`,
+      confirmLabel: "Delete template",
+    });
+    if (!confirmed) return;
     setDeleting(true);
     try {
       const res = await fetch(`/api/ptm-formats/${draft.id}`, {
@@ -229,23 +240,14 @@ export default function AdminPtmFormatPage() {
       if (genTemplateId !== "__default__")
         qs.set("template_id", genTemplateId);
       const res = await fetch(`/api/ptm-format/pdf?${qs.toString()}`);
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        toast.error(body.error ?? "Failed to generate");
-        return;
-      }
-      const blob = await res.blob();
-      const disposition = res.headers.get("Content-Disposition") ?? "";
-      const match = /filename="([^"]+)"/.exec(disposition);
-      const filename = match?.[1] ?? "ptm-format.pdf";
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      window.URL.revokeObjectURL(url);
+      const failure = await saveResponse(
+        res,
+        "ptm-format.pdf",
+        "Couldn't generate the PTM sheet"
+      );
+      if (failure) toast.error(failure);
+    } catch {
+      toast.error("Couldn't download the PTM sheet. Check your connection and try again.");
     } finally {
       setGenerating(false);
     }
@@ -256,14 +258,6 @@ export default function AdminPtmFormatPage() {
     [genClassId, generating]
   );
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-8 w-8 animate-spin text-navy-900 dark:text-gold-500" />
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-6">
       <div>
@@ -271,366 +265,352 @@ export default function AdminPtmFormatPage() {
           PTM Format
         </h1>
         <p className="text-gray-500 dark:text-gray-400 mt-1">
-          Configure the printable handout given to parents before a
-          parent-teacher meeting, and generate per-student copies for a
-          class.
+          The handout given to parents before a meeting. Print one page per
+          student for a class; what it contains is set by its template.
         </p>
       </div>
 
-      {isAdmin && (
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Template list */}
-        <Card className="lg:col-span-1">
-          <CardHeader className="flex flex-row items-center justify-between">
-            <CardTitle className="text-base flex items-center gap-2">
-              <FileText className="h-4 w-4 text-navy-900 dark:text-gold-500" />
-              Templates
-            </CardTitle>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setSelectedId("__new__")}
-            >
-              <Plus className="h-4 w-4 mr-1" />
-              New
-            </Button>
-          </CardHeader>
-          <CardContent>
-            <div className="space-y-1">
-              {templates.map((t) => {
-                const active = selectedId === t.id;
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setSelectedId(t.id)}
-                    className={`w-full text-left rounded-md px-3 py-2 text-sm transition-colors flex items-center justify-between gap-2 ${
-                      active
-                        ? "bg-navy-900 text-white"
-                        : "hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300"
-                    }`}
-                  >
-                    <span className="truncate">{t.name}</span>
-                    <span className="flex items-center gap-1">
-                      {t.is_default ? (
-                        <Star
-                          className={`h-3.5 w-3.5 ${active ? "text-amber-300" : "text-amber-500"}`}
-                          fill="currentColor"
-                        />
-                      ) : null}
-                      {!t.is_active ? (
-                        <Badge
-                          variant="outline"
-                          className="text-[10px] px-1 py-0"
-                        >
-                          off
-                        </Badge>
-                      ) : null}
-                    </span>
-                  </button>
-                );
-              })}
-              {templates.length === 0 ? (
-                <p className="text-xs text-gray-500 dark:text-gray-400 py-2">
-                  No templates yet. Click &quot;New&quot; to create one.
-                </p>
-              ) : null}
-            </div>
-          </CardContent>
-        </Card>
-
-        {/* Template editor */}
-        <Card className="lg:col-span-2">
-          <CardHeader>
-            <CardTitle className="text-base">
-              {draft
-                ? draft.id === "__new__"
-                  ? "New template"
-                  : `Edit: ${draft.name}`
-                : "Select a template"}
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            {!draft ? (
-              <p className="text-sm text-gray-500 dark:text-gray-400">
-                Pick a template from the list, or create a new one.
-              </p>
-            ) : (
-              <div className="space-y-5">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <SkeletonHandoff loading={loading} skeleton={<GeneratorBones />}>
+        {() => (
+          <div className="space-y-6">
+            {/* Generator */}
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base flex items-center gap-2">
+                  <Download className="h-4 w-4 text-navy-900 dark:text-gold-500" />
+                  Generate PDF
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   <div>
-                    <label className="text-sm font-medium mb-1.5 block">
-                      Name
-                    </label>
-                    <Input
-                      value={draft.name}
-                      onChange={(e) => patch({ name: e.target.value })}
+                    <label className="text-sm font-medium mb-1.5 block">Class</label>
+                    <ClassSelect
+                      classes={classes}
+                      value={genClassId}
+                      onValueChange={setGenClassId}
                     />
                   </div>
-                  <div className="flex items-end gap-4">
-                    <label className="flex items-center gap-2 text-sm">
-                      <input
-                        type="checkbox"
-                        checked={draft.is_default}
-                        onChange={(e) =>
-                          patch({ is_default: e.target.checked })
-                        }
-                      />
-                      Default
+                  <div>
+                    <label className="text-sm font-medium mb-1.5 block">
+                      Exam (performance snapshot)
                     </label>
-                    <label className="flex items-center gap-2 text-sm">
-                      <input
-                        type="checkbox"
-                        checked={draft.is_active}
-                        onChange={(e) =>
-                          patch({ is_active: e.target.checked })
-                        }
-                      />
-                      Active
+                    <Select
+                      value={genExamId}
+                      onValueChange={(v) => setGenExamId(v ?? "__none__")}
+                      items={[
+                        { value: "__none__", label: "(Skip performance snapshot)" },
+                        ...examTypes.map((e) => ({ value: e.id, label: e.name })),
+                      ]}
+                    >
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="__none__" label="(Skip performance snapshot)">
+                          (Skip performance snapshot)
+                        </SelectItem>
+                        {examTypes.map((e) => (
+                          <SelectItem key={e.id} value={e.id} label={e.name}>
+                            {e.name}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div>
+                    <label className="text-sm font-medium mb-1.5 block">
+                      Template
                     </label>
+                    <Select
+                      value={genTemplateId}
+                      onValueChange={(v) => setGenTemplateId(v ?? "__default__")}
+                      items={[
+                        { value: "__default__", label: "(Use default)" },
+                        ...templates
+                          .filter((t) => t.is_active)
+                          .map((t) => ({
+                            value: t.id,
+                            label: `${t.name}${t.is_default ? " · default" : ""}`,
+                          })),
+                      ]}
+                    >
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="__default__" label="(Use default)">
+                          (Use default)
+                        </SelectItem>
+                        {templates
+                          .filter((t) => t.is_active)
+                          .map((t) => (
+                            <SelectItem
+                              key={t.id}
+                              value={t.id}
+                              label={`${t.name}${t.is_default ? " · default" : ""}`}
+                            >
+                              {t.name}
+                              {t.is_default ? " · default" : ""}
+                            </SelectItem>
+                          ))}
+                      </SelectContent>
+                    </Select>
                   </div>
                 </div>
-
-                <div>
-                  <label className="text-sm font-medium mb-1.5 block">
-                    Intro text
-                  </label>
-                  <textarea
-                    rows={3}
-                    className="w-full rounded-md border border-gray-200 dark:border-border bg-white dark:bg-muted px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gold-500"
-                    value={draft.intro_text ?? ""}
-                    onChange={(e) => patch({ intro_text: e.target.value })}
-                  />
+                <div className="mt-5 flex items-center justify-end">
+                  <ProgressButton
+                    pending={generating}
+                    pendingLabel="Generating…"
+                    onClick={handleGenerate}
+                    disabled={!canGenerate}
+                  >
+                    <Download className="h-4 w-4 mr-2" />
+                    Download PDF
+                  </ProgressButton>
                 </div>
-                <div>
-                  <label className="text-sm font-medium mb-1.5 block">
-                    Closing text
-                  </label>
-                  <textarea
-                    rows={2}
-                    className="w-full rounded-md border border-gray-200 dark:border-border bg-white dark:bg-muted px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gold-500"
-                    value={draft.closing_text ?? ""}
-                    onChange={(e) => patch({ closing_text: e.target.value })}
-                  />
-                </div>
+                <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-3">
+                  One page per enrolled student. Performance snapshot is
+                  class-scope only; select an exam to include subject marks.
+                </p>
+              </CardContent>
+            </Card>
 
-                <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-                  {[
-                    ["show_student_details", "Student details"],
-                    ["show_photo", "Photo"],
-                    ["show_father_name", "Father's name"],
-                    ["show_mother_name", "Mother's name"],
-                    ["show_performance_snapshot", "Performance snapshot"],
-                    ["show_teacher_remarks_section", "Teacher remarks"],
-                    ["show_parent_signature", "Parent signature"],
-                  ].map(([key, label]) => (
-                    <label
-                      key={key}
-                      className="flex items-center gap-2 text-sm"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={
-                          (draft[key as keyof PtmFormat] as boolean) ?? false
-                        }
-                        onChange={(e) =>
-                          patch({
-                            [key]: e.target.checked,
-                          } as Partial<PtmFormat>)
-                        }
-                      />
-                      {label}
-                    </label>
-                  ))}
-                </div>
-
-                <div>
-                  <label className="text-sm font-medium mb-1.5 block">
-                    Blank remark lines (0–20)
-                  </label>
-                  <Input
-                    type="number"
-                    min={0}
-                    max={20}
-                    value={draft.teacher_remarks_lines}
-                    onChange={(e) =>
-                      patch({
-                        teacher_remarks_lines: Math.max(
-                          0,
-                          Math.min(
-                            20,
-                            Number.parseInt(e.target.value, 10) || 0
-                          )
-                        ),
-                      })
-                    }
-                    className="w-28"
-                  />
-                </div>
-
-                <div>
-                  <label className="text-sm font-medium mb-1.5 block">
-                    Signature labels (comma-separated)
-                  </label>
-                  <Input
-                    value={draft.signature_labels.join(", ")}
-                    onChange={(e) =>
-                      patch({
-                        signature_labels: e.target.value
-                          .split(",")
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      })
-                    }
-                  />
-                </div>
-
-                <div className="flex items-center justify-between pt-3 border-t border-gray-200 dark:border-gray-800">
+            {isAdmin && (
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              {/* Template list */}
+              <Card className="lg:col-span-1">
+                <CardHeader className="flex flex-row items-center justify-between">
+                  <CardTitle className="text-base flex items-center gap-2">
+                    <FileText className="h-4 w-4 text-navy-900 dark:text-gold-500" />
+                    Templates
+                  </CardTitle>
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={handleDelete}
-                    disabled={
-                      draft.id === "__new__" ||
-                      deleting ||
-                      templates.length <= 1
-                    }
-                    className="text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
+                    onClick={() => setSelectedId("__new__")}
                   >
-                    <Trash2 className="h-4 w-4 mr-2" />
-                    {deleting ? "Deleting…" : "Delete"}
+                    <Plus className="h-4 w-4 mr-1" />
+                    New
                   </Button>
-                  <Button onClick={handleSave} disabled={saving}>
-                    {saving ? (
-                      <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                    ) : (
-                      <Save className="h-4 w-4 mr-2" />
-                    )}
-                    {saving ? "Saving…" : "Save template"}
-                  </Button>
-                </div>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
-      )}
+                </CardHeader>
+                <CardContent>
+                  <div className="space-y-1">
+                    {templates.map((t) => {
+                      const active = selectedId === t.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => setSelectedId(t.id)}
+                          className={`w-full text-left rounded-md px-3 py-2 text-sm transition-colors flex items-center justify-between gap-2 ${
+                            active
+                              ? "bg-navy-900 text-white"
+                              : "hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300"
+                          }`}
+                        >
+                          <span className="truncate">{t.name}</span>
+                          <span className="flex items-center gap-1">
+                            {t.is_default ? (
+                              <Star
+                                className={`h-3.5 w-3.5 ${active ? "text-amber-300" : "text-amber-500"}`}
+                                fill="currentColor"
+                              />
+                            ) : null}
+                            {!t.is_active ? (
+                              <Badge
+                                variant="outline"
+                                className="text-[10px] px-1 py-0"
+                              >
+                                off
+                              </Badge>
+                            ) : null}
+                          </span>
+                        </button>
+                      );
+                    })}
+                    {templates.length === 0 ? (
+                      <p className="text-xs text-gray-500 dark:text-gray-400 py-2">
+                        No templates yet. Click &quot;New&quot; to create one.
+                      </p>
+                    ) : null}
+                  </div>
+                </CardContent>
+              </Card>
 
-      {/* Generator */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base flex items-center gap-2">
-            <Download className="h-4 w-4 text-navy-900 dark:text-gold-500" />
-            Generate PDF
-          </CardTitle>
-        </CardHeader>
-        <CardContent>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div>
-              <label className="text-sm font-medium mb-1.5 block">Class</label>
-              <Select
-                value={genClassId}
-                onValueChange={(v) => setGenClassId(v ?? "")}
-                items={classes.map((c) => ({
-                  value: c.id,
-                  label: formatClassName(c),
-                }))}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Select class" />
-                </SelectTrigger>
-                <SelectContent>
-                  {classes.map((c) => (
-                    <SelectItem key={c.id} value={c.id} label={formatClassName(c)}>
-                      {formatClassName(c)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              {/* Template editor */}
+              <Card className="lg:col-span-2">
+                <CardHeader>
+                  <CardTitle className="text-base">
+                    {draft
+                      ? draft.id === "__new__"
+                        ? "New template"
+                        : `Edit: ${draft.name}`
+                      : "Select a template"}
+                  </CardTitle>
+                </CardHeader>
+                <CardContent>
+                  {!draft ? (
+                    <p className="text-sm text-gray-500 dark:text-gray-400">
+                      Pick a template from the list, or create a new one.
+                    </p>
+                  ) : (
+                    <div className="space-y-5">
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div>
+                          <label className="text-sm font-medium mb-1.5 block">
+                            Name
+                          </label>
+                          <Input
+                            value={draft.name}
+                            onChange={(e) => patch({ name: e.target.value })}
+                          />
+                        </div>
+                        <div className="flex items-end gap-4">
+                          <label className="flex items-center gap-2 text-sm">
+                            <Switch
+                              checked={draft.is_default}
+                              onCheckedChange={(v) => patch({ is_default: v })}
+                            />
+                            Default
+                          </label>
+                          <label className="flex items-center gap-2 text-sm">
+                            <Switch
+                              checked={draft.is_active}
+                              onCheckedChange={(v) => patch({ is_active: v })}
+                            />
+                            Active
+                          </label>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="text-sm font-medium mb-1.5 block">
+                          Intro text
+                        </label>
+                        <textarea
+                          rows={3}
+                          className="w-full rounded-md border border-gray-200 dark:border-border bg-white dark:bg-muted px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gold-500"
+                          value={draft.intro_text ?? ""}
+                          onChange={(e) => patch({ intro_text: e.target.value })}
+                        />
+                      </div>
+                      <div>
+                        <label className="text-sm font-medium mb-1.5 block">
+                          Closing text
+                        </label>
+                        <textarea
+                          rows={2}
+                          className="w-full rounded-md border border-gray-200 dark:border-border bg-white dark:bg-muted px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gold-500"
+                          value={draft.closing_text ?? ""}
+                          onChange={(e) => patch({ closing_text: e.target.value })}
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+                        {[
+                          ["show_student_details", "Student details"],
+                          ["show_photo", "Photo"],
+                          ["show_father_name", "Father's name"],
+                          ["show_mother_name", "Mother's name"],
+                          ["show_performance_snapshot", "Performance snapshot"],
+                          ["show_teacher_remarks_section", "Teacher remarks"],
+                          ["show_parent_signature", "Parent signature"],
+                        ].map(([key, label]) => (
+                          <label
+                            key={key}
+                            className="flex items-center gap-2 text-sm"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={
+                                (draft[key as keyof PtmFormat] as boolean) ?? false
+                              }
+                              onChange={(e) =>
+                                patch({
+                                  [key]: e.target.checked,
+                                } as Partial<PtmFormat>)
+                              }
+                            />
+                            {label}
+                          </label>
+                        ))}
+                      </div>
+
+                      <div>
+                        <label className="text-sm font-medium mb-1.5 block">
+                          Blank remark lines (0–20)
+                        </label>
+                        <Input
+                          type="number"
+                          min={0}
+                          max={20}
+                          value={draft.teacher_remarks_lines}
+                          onChange={(e) =>
+                            patch({
+                              teacher_remarks_lines: Math.max(
+                                0,
+                                Math.min(
+                                  20,
+                                  Number.parseInt(e.target.value, 10) || 0
+                                )
+                              ),
+                            })
+                          }
+                          className="w-28"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="text-sm font-medium mb-1.5 block">
+                          Signature labels (comma-separated)
+                        </label>
+                        <Input
+                          value={draft.signature_labels.join(", ")}
+                          onChange={(e) =>
+                            patch({
+                              signature_labels: e.target.value
+                                .split(",")
+                                .map((s) => s.trim())
+                                .filter(Boolean),
+                            })
+                          }
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between pt-3 border-t border-gray-200 dark:border-gray-800">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={handleDelete}
+                          disabled={
+                            draft.id === "__new__" ||
+                            deleting ||
+                            templates.length <= 1
+                          }
+                          className="text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
+                        >
+                          <Trash2 className="h-4 w-4 mr-2" />
+                          {deleting ? "Deleting…" : "Delete"}
+                        </Button>
+                        <Button onClick={handleSave} disabled={saving}>
+                          {saving ? (
+                            <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                          ) : (
+                            <Save className="h-4 w-4 mr-2" />
+                          )}
+                          {saving ? "Saving…" : "Save template"}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
             </div>
-            <div>
-              <label className="text-sm font-medium mb-1.5 block">
-                Exam (performance snapshot)
-              </label>
-              <Select
-                value={genExamId}
-                onValueChange={(v) => setGenExamId(v ?? "__none__")}
-                items={[
-                  { value: "__none__", label: "(Skip performance snapshot)" },
-                  ...examTypes.map((e) => ({ value: e.id, label: e.name })),
-                ]}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="__none__" label="(Skip performance snapshot)">
-                    (Skip performance snapshot)
-                  </SelectItem>
-                  {examTypes.map((e) => (
-                    <SelectItem key={e.id} value={e.id} label={e.name}>
-                      {e.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div>
-              <label className="text-sm font-medium mb-1.5 block">
-                Template
-              </label>
-              <Select
-                value={genTemplateId}
-                onValueChange={(v) => setGenTemplateId(v ?? "__default__")}
-                items={[
-                  { value: "__default__", label: "(Use default)" },
-                  ...templates
-                    .filter((t) => t.is_active)
-                    .map((t) => ({
-                      value: t.id,
-                      label: `${t.name}${t.is_default ? " · default" : ""}`,
-                    })),
-                ]}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="__default__" label="(Use default)">
-                    (Use default)
-                  </SelectItem>
-                  {templates
-                    .filter((t) => t.is_active)
-                    .map((t) => (
-                      <SelectItem
-                        key={t.id}
-                        value={t.id}
-                        label={`${t.name}${t.is_default ? " · default" : ""}`}
-                      >
-                        {t.name}
-                        {t.is_default ? " · default" : ""}
-                      </SelectItem>
-                    ))}
-                </SelectContent>
-              </Select>
-            </div>
+            )}
           </div>
-          <div className="mt-5 flex items-center justify-end">
-            <Button onClick={handleGenerate} disabled={!canGenerate}>
-              {generating ? (
-                <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-              ) : (
-                <Download className="h-4 w-4 mr-2" />
-              )}
-              {generating ? "Generating…" : "Download PDF"}
-            </Button>
-          </div>
-          <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-3">
-            One page per enrolled student. Performance snapshot is
-            class-scope only; select an exam to include subject marks.
-          </p>
-        </CardContent>
-      </Card>
+        )}
+      </SkeletonHandoff>
     </div>
   );
 }
@@ -641,4 +621,22 @@ async function getAuthHeader(): Promise<string> {
     data: { session },
   } = await supabase.auth.getSession();
   return session?.access_token ? `Bearer ${session.access_token}` : "";
+}
+
+function GeneratorBones() {
+  return (
+    <Card>
+      <CardHeader>
+        <Bone className="h-5 w-32" />
+      </CardHeader>
+      <CardContent>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <FieldBones />
+          <FieldBones />
+          <FieldBones />
+        </div>
+        <Bone className="mt-5 ml-auto h-10 w-36 rounded-lg sm:h-8" />
+      </CardContent>
+    </Card>
+  );
 }

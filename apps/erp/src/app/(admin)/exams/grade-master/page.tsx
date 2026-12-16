@@ -30,6 +30,9 @@ import {
   SelectValue,
 } from "@nkps/shared/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@nkps/shared/components/ui/tabs";
+import { Switch } from "@nkps/shared/components/ui/switch";
+import { HoldButton } from "@nkps/shared/components/ui/hold-button";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
 import {
   Plus,
   Trash2,
@@ -41,6 +44,7 @@ import {
 import { toast } from "sonner";
 import { formatClassName } from "@nkps/shared/lib/utils";
 import type { Class } from "@nkps/shared/types";
+import { Bone } from "@/components/exams/Bones";
 
 type Scope = "scholastic" | "non_scholastic";
 
@@ -166,14 +170,6 @@ export default function GradeMasterPage() {
     setEditOpen(true);
   };
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-6 w-6 animate-spin" />
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-6">
       <div className="flex items-start justify-between gap-4 flex-wrap">
@@ -188,6 +184,7 @@ export default function GradeMasterPage() {
         </div>
         <Button
           onClick={() => openCreate(scopeTab)}
+          disabled={loading}
           className="bg-navy-900 text-white hover:bg-navy-900/90"
         >
           <Plus className="h-4 w-4 mr-2" />
@@ -202,122 +199,126 @@ export default function GradeMasterPage() {
         </TabsList>
       </Tabs>
 
-      {scopedScales.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-gray-300 dark:border-gray-700 p-10 text-center">
-          <p className="text-gray-500 dark:text-gray-400">
-            No {scopeTab === "scholastic" ? "scholastic" : "non-scholastic"}{" "}
-            scales yet. Click &quot;New Scale&quot; to create one.
-          </p>
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {scopedScales.map((scale) => {
-            const assignedClasses = classes.filter((c) =>
-              scale.assigned_class_ids.includes(c.id)
-            );
-            return (
-              <Card
-                key={scale.id}
-                className="bg-white dark:bg-card rounded-2xl"
-              >
-                <CardHeader className="pb-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <CardTitle className="text-base font-heading flex items-center gap-2 flex-wrap">
-                        <span className="truncate">{scale.name}</span>
-                        {scale.is_default && (
-                          <Badge className="bg-gold-500/15 text-gold-700 dark:text-gold-400 border-gold-500/30">
-                            <Star className="h-3 w-3 mr-1 fill-current" />
-                            Default
-                          </Badge>
-                        )}
-                      </CardTitle>
-                      <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-                        {scale.assigned_class_ids.length > 0
-                          ? `Overrides on ${scale.assigned_class_ids.length} class${scale.assigned_class_ids.length === 1 ? "" : "es"}`
-                          : scale.is_default
-                          ? "Applies to every class without an override"
-                          : "Not assigned to any class"}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        onClick={() => openEdit(scale)}
-                        aria-label="Edit grade scale"
-                        className="text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30"
-                        title="Edit scale"
-                      >
-                        <Pencil className="h-4 w-4" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        onClick={() => setDeleteTarget(scale)}
-                        aria-label="Delete grade scale"
-                        className="text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
-                        title="Delete scale"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </Button>
-                    </div>
-                  </div>
-                </CardHeader>
-                <CardContent className="pt-0 space-y-4">
-                  <div>
-                    <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500 mb-2">
-                      Grade Bands
-                    </p>
-                    <div className="grid grid-cols-2 gap-x-4 gap-y-1.5"> {/* mobile-layout-ok: grade pills, "A+" and a range */}
-                      {scale.bands.map((b, i) => (
-                        <div
-                          key={i}
-                          className="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-md bg-gray-50 dark:bg-muted/40"
-                        >
-                          <span className="font-heading text-sm font-semibold text-navy-900 dark:text-white w-8 shrink-0">
-                            {b.label}
-                          </span>
-                          <span className="font-mono text-xs text-gray-600 dark:text-gray-300 whitespace-nowrap">
-                            {formatPct(b.min_pct)}–{formatPct(b.max_pct)}%
-                          </span>
+      <SkeletonHandoff loading={loading} skeleton={<ScaleBones />}>
+        {() =>
+          scopedScales.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-gray-300 dark:border-gray-700 p-10 text-center">
+              <p className="text-gray-500 dark:text-gray-400">
+                No {scopeTab === "scholastic" ? "scholastic" : "non-scholastic"}{" "}
+                scales yet. Click &quot;New Scale&quot; to create one.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {scopedScales.map((scale) => {
+                const assignedClasses = classes.filter((c) =>
+                  scale.assigned_class_ids.includes(c.id)
+                );
+                return (
+                  <Card
+                    key={scale.id}
+                    className="bg-white dark:bg-card rounded-2xl"
+                  >
+                    <CardHeader className="pb-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <CardTitle className="text-base font-heading flex items-center gap-2 flex-wrap">
+                            <span className="truncate">{scale.name}</span>
+                            {scale.is_default && (
+                              <Badge className="bg-gold-500/15 text-gold-700 dark:text-gold-400 border-gold-500/30">
+                                <Star className="h-3 w-3 mr-1 fill-current" />
+                                Default
+                              </Badge>
+                            )}
+                          </CardTitle>
+                          <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                            {scale.assigned_class_ids.length > 0
+                              ? `Overrides on ${scale.assigned_class_ids.length} class${scale.assigned_class_ids.length === 1 ? "" : "es"}`
+                              : scale.is_default
+                              ? "Applies to every class without an override"
+                              : "Not assigned to any class"}
+                          </p>
                         </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  {assignedClasses.length > 0 && (
-                    <div>
-                      <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500 mb-2">
-                        Assigned Classes
-                      </p>
-                      <div className="flex flex-wrap gap-1">
-                        {assignedClasses.slice(0, 8).map((cls) => (
-                          <Badge
-                            key={cls.id}
-                            variant="outline"
-                            className="text-xs font-normal"
+                        <div className="flex items-center gap-1 shrink-0">
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            onClick={() => openEdit(scale)}
+                            aria-label="Edit grade scale"
+                            className="text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30"
+                            title="Edit scale"
                           >
-                            {formatClassName(cls)}
-                          </Badge>
-                        ))}
-                        {assignedClasses.length > 8 && (
-                          <Badge
-                            variant="outline"
-                            className="text-xs font-normal bg-gray-50 dark:bg-muted/40"
+                            <Pencil className="h-4 w-4" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            onClick={() => setDeleteTarget(scale)}
+                            aria-label="Delete grade scale"
+                            className="text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
+                            title="Delete scale"
                           >
-                            +{assignedClasses.length - 8} more
-                          </Badge>
-                        )}
+                            <Trash2 className="h-4 w-4" />
+                          </Button>
+                        </div>
                       </div>
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
-            );
-          })}
-        </div>
-      )}
+                    </CardHeader>
+                    <CardContent className="pt-0 space-y-4">
+                      <div>
+                        <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500 mb-2">
+                          Grade Bands
+                        </p>
+                        <div className="grid grid-cols-2 gap-x-4 gap-y-1.5"> {/* mobile-layout-ok: grade pills, "A+" and a range */}
+                          {scale.bands.map((b, i) => (
+                            <div
+                              key={i}
+                              className="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-md bg-gray-50 dark:bg-muted/40"
+                            >
+                              <span className="font-heading text-sm font-semibold text-navy-900 dark:text-white w-8 shrink-0">
+                                {b.label}
+                              </span>
+                              <span className="font-mono text-xs text-gray-600 dark:text-gray-300 whitespace-nowrap">
+                                {formatPct(b.min_pct)}–{formatPct(b.max_pct)}%
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      {assignedClasses.length > 0 && (
+                        <div>
+                          <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500 mb-2">
+                            Assigned Classes
+                          </p>
+                          <div className="flex flex-wrap gap-1">
+                            {assignedClasses.slice(0, 8).map((cls) => (
+                              <Badge
+                                key={cls.id}
+                                variant="outline"
+                                className="text-xs font-normal"
+                              >
+                                {formatClassName(cls)}
+                              </Badge>
+                            ))}
+                            {assignedClasses.length > 8 && (
+                              <Badge
+                                variant="outline"
+                                className="text-xs font-normal bg-gray-50 dark:bg-muted/40"
+                              >
+                                +{assignedClasses.length - 8} more
+                              </Badge>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </CardContent>
+                  </Card>
+                );
+              })}
+            </div>
+          )
+        }
+      </SkeletonHandoff>
 
       {editTarget && (
         <EditScaleDialog
@@ -554,9 +555,9 @@ function EditScaleDialog({
               />
             </div>
             <label className="flex items-center gap-2 text-sm cursor-pointer select-none h-9">
-              <Checkbox
+              <Switch
                 checked={isDefault}
-                onCheckedChange={(v) => setIsDefault(Boolean(v))}
+                onCheckedChange={setIsDefault}
                 disabled={scale.is_default && !isCreating}
               />
               <span>
@@ -869,20 +870,39 @@ function DeleteScaleDialog({
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
             Cancel
           </Button>
-          <Button
-            onClick={handleDelete}
+          <HoldButton
+            onConfirm={handleDelete}
             disabled={
               busy ||
               (scale.is_default && !promoteCandidate) ||
               (!scale.is_default && scale.assigned_class_ids.length > 0)
             }
-            className="bg-red-600 text-white hover:bg-red-700"
           >
-            {busy && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
+            {busy && <Loader2 className="mr-2 inline-block h-4 w-4 animate-spin" />}
             {scale.is_default ? "Promote & Delete" : "Delete"}
-          </Button>
+          </HoldButton>
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function ScaleBones() {
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      {Array.from({ length: 2 }, (_, i) => (
+        <Card key={i} className="bg-white dark:bg-card rounded-2xl">
+          <CardHeader className="pb-3">
+            <Bone className="h-5 w-40" />
+            <Bone className="h-3 w-56" />
+          </CardHeader>
+          <CardContent className="space-y-1.5">
+            {Array.from({ length: 4 }, (_, r) => (
+              <Bone key={r} className="h-8 rounded-md" />
+            ))}
+          </CardContent>
+        </Card>
+      ))}
+    </div>
   );
 }

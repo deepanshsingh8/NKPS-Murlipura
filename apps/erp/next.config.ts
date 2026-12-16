@@ -1,34 +1,28 @@
 import type { NextConfig } from "next";
+import { createHash } from "node:crypto";
 
-// Content-Security-Policy. 'unsafe-inline' on script-src is required by Next's
-// App Router (nonce-less inline hydration scripts); the other directives still
-// constrain exfiltration and clickjacking. Origins:
-//   - Supabase: storage images (img) + REST/auth (connect)
-//   - OpenStreetMap tiles: transport slab map base layer (img)
-//   - Nominatim: transport address geocoding fallback fetch (connect)
-//   - Google Maps JS API: Places Autocomplete on the transport address fields.
-//     The js-api-loader injects scripts from maps.googleapis.com/maps.gstatic.com
-//     (script), the widget XHRs to maps.googleapis.com (connect), and its
-//     dropdown shows the "powered by Google" logo from maps.gstatic.com (img).
-const CSP = [
-  "default-src 'self'",
-  "script-src 'self' 'unsafe-inline' https://maps.googleapis.com https://maps.gstatic.com",
-  "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: blob: https://*.supabase.co https://*.tile.openstreetmap.org https://tile.openstreetmap.org https://maps.googleapis.com https://maps.gstatic.com",
-  "font-src 'self' data:",
-  "connect-src 'self' https://*.supabase.co https://nominatim.openstreetmap.org https://maps.googleapis.com",
-  "object-src 'none'",
-  "base-uri 'self'",
-  "form-action 'self'",
-  "frame-ancestors 'none'",
-  // PWA: the service worker and web-app manifest are same-origin. These
-  // fall back to default-src 'self' if omitted, but are made explicit so
-  // the fallback chain doesn't have to be reasoned about.
-  "worker-src 'self'",
-  "manifest-src 'self'",
-].join("; ");
+// Content-Security-Policy is NOT set here. It carries a fresh nonce per
+// request, so it is built in the proxy (src/proxy.ts → @nkps/shared
+// lib/supabase/middleware.ts + lib/security/csp.ts) and set on documents only.
+// Every third-party origin the app loads from is listed there.
 
 const nextConfig: NextConfig = {
+  // No `X-Powered-By: Next.js` — it only tells a scanner what to try.
+  poweredByHeader: false,
+  // An opaque token for this build, the same in the client bundle and the
+  // server functions, so an open page can tell when a newer deployment has
+  // replaced the one it loaded (see @nkps/shared lib/build-id.ts). Hashed:
+  // the commit itself has no business in a public bundle.
+  env: {
+    NEXT_PUBLIC_BUILD_ID: createHash("sha256")
+      .update(
+        process.env.VERCEL_GIT_COMMIT_SHA ??
+          process.env.VERCEL_DEPLOYMENT_ID ??
+          String(Date.now())
+      )
+      .digest("hex")
+      .slice(0, 16),
+  },
   transpilePackages: ["@nkps/shared"],
   images: {
     unoptimized: true,
@@ -81,15 +75,22 @@ const nextConfig: NextConfig = {
       {
         source: "/(.*)",
         headers: [
-          { key: "Content-Security-Policy", value: CSP },
           { key: "X-Frame-Options", value: "DENY" },
           { key: "X-Content-Type-Options", value: "nosniff" },
           { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
           { key: "X-DNS-Prefetch-Control", value: "on" },
+          // TODO(owner decision): add `; preload` and submit the domain to
+          // hstspreload.org. Deliberately not done here: preload is baked into
+          // browser builds and takes months to undo, and it would bind every
+          // subdomain of nkpublicschool.com to HTTPS forever.
           {
             key: "Strict-Transport-Security",
             value: "max-age=31536000; includeSubDomains",
           },
+          // Puts this window in its own browsing-context group, so a page this
+          // site opens (or that opens it) can't hold a window.opener handle
+          // into it. Same-origin popups (print windows) are unaffected.
+          { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
           {
             key: "Permissions-Policy",
             value: "camera=(), microphone=(), geolocation=()",

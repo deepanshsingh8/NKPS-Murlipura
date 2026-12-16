@@ -14,13 +14,6 @@ import {
 } from "@nkps/shared/components/ui/card";
 import { Input } from "@nkps/shared/components/ui/input";
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@nkps/shared/components/ui/select";
-import {
   Table,
   TableBody,
   TableCell,
@@ -38,12 +31,15 @@ import { TableExportButton } from "@nkps/shared/components/ui/table-export-butto
 import { toast } from "sonner";
 import {
   ClipboardCheck,
-  Loader2,
   CheckCircle2,
   Users,
 } from "lucide-react";
-import { formatClassName } from "@nkps/shared/lib/utils";
 import type { AttendanceStatus } from "@nkps/shared/types";
+import { PageHandoff } from "@/components/portal/PageHandoff";
+import { PickerSkeleton, TableCardSkeleton } from "@/components/portal/skeletons";
+import { ProgressButton } from "@nkps/shared/components/ui/progress-button";
+import { SkeletonHandoff } from "@nkps/shared/components/ui/skeleton-handoff";
+import { ClassSelect } from "@/components/ClassSelect";
 
 interface ClassOption {
   id: string;
@@ -264,15 +260,9 @@ export default function TeacherAttendancePage() {
 
   const table = useTableControls({ rows: students, columns });
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="h-8 w-8 animate-spin rounded-full border-4 border-navy-900 border-t-transparent" />
-      </div>
-    );
-  }
+  if (loading) return <PageHandoff loading skeleton={<PickerSkeleton fields={2} />} />;
 
-  return (
+  const content = (
     <div className="space-y-6">
       {/* Header */}
       <div>
@@ -292,22 +282,11 @@ export default function TeacherAttendancePage() {
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-200 mb-1">
                 Class
               </label>
-              <Select
+              <ClassSelect
+                classes={classes}
                 value={selectedClassId}
-                items={classes.map((c) => ({ value: c.id, label: formatClassName(c) }))}
-                onValueChange={(val) => val && setSelectedClassId(val)}
-              >
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder="Select a class" />
-                </SelectTrigger>
-                <SelectContent>
-                  {classes.map((c) => (
-                    <SelectItem key={c.id} value={c.id} label={formatClassName(c)}>
-                      {formatClassName(c)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                onValueChange={setSelectedClassId}
+              />
             </div>
             <div className="sm:w-48">
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-200 mb-1">
@@ -333,130 +312,129 @@ export default function TeacherAttendancePage() {
       )}
 
       {/* Student Roster */}
-      {selectedClassId && !loadingStudents && students.length > 0 && (
-        <Card className="erp-card">
-          <CardHeader className="flex flex-row items-center justify-between">
-            <CardTitle className="flex items-center gap-2 text-navy-900 dark:text-white">
-              <Users className="h-5 w-5 text-gold-500" />
-              Student Roster ({students.length})
-            </CardTitle>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={markAllPresent}
-              className="text-green-700 dark:text-green-400 border-green-300 hover:bg-green-50 dark:hover:bg-green-950/30"
-            >
-              <CheckCircle2 className="h-4 w-4 mr-1" />
-              Mark All Present
-            </Button>
-          </CardHeader>
-          <CardContent>
-            {/* Summary badges */}
-            <div className="flex gap-3 mb-4">
-              <Badge className="bg-green-100 dark:bg-green-950/30 text-green-700 dark:text-green-400">
-                Present: {presentCount}
-              </Badge>
-              <Badge className="bg-red-100 dark:bg-red-950/30 text-red-700 dark:text-red-400">
-                Absent: {absentCount}
-              </Badge>
-              <Badge className="bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400">
-                Late: {lateCount}
-              </Badge>
-            </div>
+      {selectedClassId && (
+        <SkeletonHandoff loading={loadingStudents} skeleton={<TableCardSkeleton rows={8} />}>
+          {students.length > 0 ? (
+            <Card className="erp-card">
+              <CardHeader className="flex flex-row items-center justify-between">
+                <CardTitle className="flex items-center gap-2 text-navy-900 dark:text-white">
+                  <Users className="h-5 w-5 text-gold-500" />
+                  Student Roster ({students.length})
+                </CardTitle>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={markAllPresent}
+                  className="text-green-700 dark:text-green-400 border-green-300 hover:bg-green-50 dark:hover:bg-green-950/30"
+                >
+                  <CheckCircle2 className="h-4 w-4 mr-1" />
+                  Mark All Present
+                </Button>
+              </CardHeader>
+              <CardContent>
+                {/* Summary badges */}
+                <div className="flex gap-3 mb-4">
+                  <Badge className="bg-green-100 dark:bg-green-950/30 text-green-700 dark:text-green-400">
+                    Present: {presentCount}
+                  </Badge>
+                  <Badge className="bg-red-100 dark:bg-red-950/30 text-red-700 dark:text-red-400">
+                    Absent: {absentCount}
+                  </Badge>
+                  <Badge className="bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400">
+                    Late: {lateCount}
+                  </Badge>
+                </div>
 
-            {/* Header sorting/filtering only changes what's on screen — the
-                submit handler still posts every student in `students`. */}
-            <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
-              <TableFilterSummary
-                ctl={table}
-                total={students.length}
-                shown={table.rows.length}
-                className="mb-0 mr-auto"
-            />
-              <TableExportButton
-                ctl={table}
-                filename="class-attendance"
-                title="Class Attendance"
-                featureKey="attendance"
-              />
-            </div>
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <SortFilterHead ctl={table} col="roll_number" className="w-20" />
-                  <SortFilterHead ctl={table} col="full_name" />
-                  <SortFilterHead ctl={table} col="status" align="right" />
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {table.rows.length === 0 && (
-                  <TableRow>
-                    <TableCell colSpan={3} className="py-10 text-center text-gray-500 dark:text-gray-400">
-                      No students match the column filters.
-                    </TableCell>
-                  </TableRow>
-                )}
-                {table.rows.map((student) => (
-                  <TableRow key={student.student_id}>
-                    <TableCell className="font-medium text-gray-600 dark:text-gray-300">
-                      {student.roll_number ?? "-"}
-                    </TableCell>
-                    <TableCell className="font-medium">
-                      {student.full_name}
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <div className="inline-flex gap-1">
-                        {STATUS_OPTIONS.map((opt) => (
-                          <button
-                            key={opt.value}
-                            type="button"
-                            onClick={() =>
-                              setStudentStatus(student.student_id, opt.value)
-                            }
-                            className={`px-3 py-1 rounded-md text-xs font-medium transition-colors ${
-                              student.status === opt.value
-                                ? opt.color + " ring-2 ring-offset-1 ring-current"
-                                : "bg-gray-100 dark:bg-muted text-gray-400 hover:bg-gray-200 dark:hover:bg-muted"
-                            }`}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
+                {/* Header sorting/filtering only changes what's on screen — the
+                    submit handler still posts every student in `students`. */}
+                <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
+                  <TableFilterSummary
+                    ctl={table}
+                    total={students.length}
+                    shown={table.rows.length}
+                    className="mb-0 mr-auto"
+                />
+                  <TableExportButton
+                    ctl={table}
+                    filename="class-attendance"
+                    title="Class Attendance"
+                    featureKey="attendance"
+                  />
+                </div>
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <SortFilterHead ctl={table} col="roll_number" className="w-20" />
+                      <SortFilterHead ctl={table} col="full_name" />
+                      <SortFilterHead ctl={table} col="status" align="right" />
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {table.rows.length === 0 && (
+                      <TableRow>
+                        <TableCell colSpan={3} className="py-10 text-center text-gray-500 dark:text-gray-400">
+                          No students match the column filters.
+                        </TableCell>
+                      </TableRow>
+                    )}
+                    {table.rows.map((student) => (
+                      <TableRow key={student.student_id}>
+                        <TableCell className="font-medium text-gray-600 dark:text-gray-300">
+                          {student.roll_number ?? "-"}
+                        </TableCell>
+                        <TableCell className="font-medium">
+                          {student.full_name}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <div className="inline-flex gap-1">
+                            {STATUS_OPTIONS.map((opt) => (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                onClick={() =>
+                                  setStudentStatus(student.student_id, opt.value)
+                                }
+                                className={`px-3 py-1 rounded-md text-xs font-medium transition-colors ${
+                                  student.status === opt.value
+                                    ? opt.color + " ring-2 ring-offset-1 ring-current"
+                                    : "bg-gray-100 dark:bg-muted text-gray-400 hover:bg-gray-200 dark:hover:bg-muted"
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
 
-            {/* Submit */}
-            <div className="flex justify-end mt-6">
-              <Button
-                onClick={handleSubmit}
-                disabled={submitting}
-                className="bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900 px-8"
-              >
-                {submitting && (
-                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                )}
-                <ClipboardCheck className="h-4 w-4 mr-2" />
-                {alreadyMarked ? "Update Attendance" : "Submit Attendance"}
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
-      )}
-
-      {/* Empty states */}
-      {selectedClassId && !loadingStudents && students.length === 0 && (
-        <Card className="erp-card">
-          <CardContent className="flex items-center justify-center py-12">
-            <div className="text-center text-gray-400 dark:text-gray-500">
-              <Users className="h-10 w-10 mx-auto mb-3 opacity-50" />
-              <p className="text-sm">No students enrolled in this class</p>
-            </div>
-          </CardContent>
-        </Card>
+                {/* Submit */}
+                <div className="flex justify-end mt-6">
+                  <ProgressButton
+                    onClick={handleSubmit}
+                    pending={submitting}
+                    pendingLabel="Saving attendance…"
+                    className="bg-navy-900 hover:bg-navy-800 text-white dark:bg-gold-500 dark:hover:bg-gold-400 dark:text-navy-900 px-8"
+                  >
+                    <ClipboardCheck className="h-4 w-4 mr-2" />
+                    {alreadyMarked ? "Update Attendance" : "Submit Attendance"}
+                  </ProgressButton>
+                </div>
+              </CardContent>
+            </Card>
+          ) : (
+            <Card className="erp-card">
+              <CardContent className="flex items-center justify-center py-12">
+                <div className="text-center text-gray-400 dark:text-gray-500">
+                  <Users className="h-10 w-10 mx-auto mb-3 opacity-50" />
+                  <p className="text-sm">No students enrolled in this class</p>
+                </div>
+              </CardContent>
+            </Card>
+          )}
+        </SkeletonHandoff>
       )}
 
       {!selectedClassId && (
@@ -468,12 +446,6 @@ export default function TeacherAttendancePage() {
             </div>
           </CardContent>
         </Card>
-      )}
-
-      {loadingStudents && (
-        <div className="flex justify-center py-12">
-          <Loader2 className="h-6 w-6 animate-spin text-gray-400 dark:text-gray-500" />
-        </div>
       )}
 
       {classes.length === 0 && (
@@ -491,4 +463,6 @@ export default function TeacherAttendancePage() {
       )}
     </div>
   );
+
+  return <PageHandoff skeleton={<PickerSkeleton fields={2} />}>{content}</PageHandoff>;
 }

@@ -1,7 +1,7 @@
 "use client";
 
 import { Label } from "@nkps/shared/components/ui/label";
-import { Checkbox } from "@nkps/shared/components/ui/checkbox";
+import { Switch } from "@nkps/shared/components/ui/switch";
 import {
   Card,
   CardContent,
@@ -35,11 +35,11 @@ export function DisplaySection({
         </p>
       </CardHeader>
       <CardContent className="space-y-4">
-        <div className="flex items-center gap-2">
-          <Checkbox
+        <div className="flex items-center gap-3">
+          <Switch
             id="show-rank"
             checked={showRank}
-            onCheckedChange={(v) => onChange({ show_rank: Boolean(v) })}
+            onCheckedChange={(v) => onChange({ show_rank: v })}
           />
           <Label
             htmlFor="show-rank"
@@ -54,12 +54,12 @@ export function DisplaySection({
           </Label>
         </div>
 
-        <div className="flex items-center gap-2">
-          <Checkbox
+        <div className="flex items-center gap-3">
+          <Switch
             id="show-extra"
             checked={showExtraSeparately}
             onCheckedChange={(v) =>
-              onChange({ show_extra_separately: Boolean(v) })
+              onChange({ show_extra_separately: v })
             }
           />
           <Label
@@ -68,18 +68,18 @@ export function DisplaySection({
           >
             Show optional subjects in a separate table
             <span className="ml-2 text-[10px] font-normal text-gray-500">
-              When unchecked, optional subjects are merged into the main
+              When off, optional subjects are merged into the main
               subject table and counted toward the overall percentage.
             </span>
           </Label>
         </div>
 
-        <div className="flex items-center gap-2">
-          <Checkbox
+        <div className="flex items-center gap-3">
+          <Switch
             id="show-division"
             checked={showDivision}
             onCheckedChange={(v) =>
-              onChange({ show_division: Boolean(v) })
+              onChange({ show_division: v })
             }
           />
           <Label

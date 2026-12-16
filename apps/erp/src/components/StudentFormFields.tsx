@@ -10,7 +10,7 @@ import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Input } from "@nkps/shared/components/ui/input";
 import { Label } from "@nkps/shared/components/ui/label";
 import { Field, FieldRow } from "@nkps/shared/components/ui/field";
-import { Checkbox } from "@nkps/shared/components/ui/checkbox";
+import { Switch } from "@nkps/shared/components/ui/switch";
 import {
   Select,
   SelectContent,
@@ -19,7 +19,6 @@ import {
   SelectValue,
 } from "@nkps/shared/components/ui/select";
 import { ChevronDown, ChevronRight } from "lucide-react";
-import { formatClassName } from "@nkps/shared/lib/utils";
 import {
   getTemplateField,
   indianNationalFromNationality,
@@ -27,6 +26,7 @@ import {
 } from "@nkps/shared/lib/student-template";
 import type { StudentTemplateField } from "@nkps/shared/lib/student-template";
 import type { Stream } from "@nkps/shared/types";
+import { ClassSelect } from "@/components/ClassSelect";
 
 export interface StudentFormClassOption {
   id: string;
@@ -474,34 +474,22 @@ export function StudentFormFields({
             {renderField("admission_date")}
             <div>
               <Label className="text-xs font-medium">Class *</Label>
-              <Select
+              <ClassSelect
+                classes={classes}
                 value={formData.class_id}
-                items={classes.map((c) => ({ value: c.id, label: formatClassName(c) }))}
-                onValueChange={(val) => {
-                  if (val) {
-                    const cls = classes.find((c) => c.id === val);
-                    // Stream follows the class: a stream-bound class (e.g.
-                    // "XI Science-A") auto-fills it; any other class clears
-                    // it so a stale stream can't stick to a Nursery–X child.
-                    setFormData((prev) => ({
-                      ...prev,
-                      class_id: val,
-                      stream_id: cls?.stream_id ?? "",
-                    }));
-                  }
+                onValueChange={(id) => {
+                  const cls = classes.find((c) => c.id === id);
+                  // Stream follows the class: a stream-bound class (e.g.
+                  // "XI Science-A") auto-fills it; any other class clears
+                  // it so a stale stream can't stick to a Nursery–X child.
+                  setFormData((prev) => ({
+                    ...prev,
+                    class_id: id,
+                    stream_id: cls?.stream_id ?? "",
+                  }));
                 }}
-              >
-                <SelectTrigger className={`w-full mt-1 h-9 ${fieldError("class_id") ? errorRing : ""}`}>
-                  <SelectValue placeholder="Select class..." />
-                </SelectTrigger>
-                <SelectContent>
-                  {classes.map((c) => (
-                    <SelectItem key={c.id} value={c.id} label={formatClassName(c)}>
-                      {formatClassName(c)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                className={`mt-1 ${fieldError("class_id") ? errorRing : ""}`}
+              />
             </div>
             <div>
               <Label className="text-xs font-medium">Stream</Label>
@@ -552,13 +540,12 @@ export function StudentFormFields({
                 disabled={!formData.roll_number_manual}
               />
               <div className="mt-2 flex items-start gap-2">
-                <Checkbox
+                <Switch
                   id="roll_number_manual"
                   checked={formData.roll_number_manual}
-                  onCheckedChange={(val) =>
-                    setFormData((prev) => ({ ...prev, roll_number_manual: val === true }))
+                  onCheckedChange={(checked) =>
+                    setFormData((prev) => ({ ...prev, roll_number_manual: checked }))
                   }
-                  className="mt-0.5"
                 />
                 <div className="flex-1">
                   <Label
